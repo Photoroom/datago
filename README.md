@@ -179,7 +179,7 @@ The existing Rust `get_sample()` remains a compatibility wrapper: it logs failur
 and returns `None`. Use `try_get_sample()` when failure must be distinguished from
 normal exhaustion. Python propagates failures through its existing read methods.
 
-### Release notes: unreleased
+### Release notes: 2026.12.1
 
 - **Breaking change:** filesystem sample IDs are the plain image path
   (`/data/train/x.jpg`), like the IDs of the other sources. They used to be the
@@ -441,11 +441,14 @@ rustflags = [
 
 A source only says where samples come from: `enumerate` sends work items from a
 feeder thread and returns when there are no more, and `load` prepares one sample
-per item. Adding a source means implementing `Source` in one file and adding a
-`SourceType` variant. Tasks return prepared samples to the coordinator. Only the
-coordinator writes to the output queue, so counting, cancellation, and
-end-of-stream behavior are shared by all sources. Encoded bytes and raw pixel layouts are interpreted separately;
-public payload fields remain compatible, with validation before pixel conversion.
+per item. Tasks return prepared samples to the coordinator. Only the coordinator
+writes to the output queue, so counting, cancellation, and end-of-stream behavior
+are shared by all sources. Encoded bytes and raw pixel layouts are interpreted
+separately. Public payload fields remain compatible, with validation before
+pixel conversion.
+
+To add a source, implement `Source`, add a `SourceType` variant in `config.rs`,
+and dispatch it to `launch` in `client.rs`.
 
 ## DB benchmark CLI
 

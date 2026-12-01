@@ -10,11 +10,11 @@
 //!  Source::enumerate ─ items ─► Source::load × max_tasks ─ samples ─► client
 //! ```
 //!
-//! Both stages are async and run on runtimes the engine builds, so a source
-//! never picks a runtime flavor, sizes one, or watches for cancellation.
+//! The engine creates the runtimes for both async stages and handles
+//! cancellation. A source can specify how many threads enumeration needs.
 //!
-//! Adding a source means implementing the trait in one file and adding one
-//! `SourceType` variant; nothing in this module needs to change.
+//! To add a source, implement [`Source`], add a `SourceType` variant in
+//! `config.rs`, and dispatch that variant to `launch` in `client.rs`.
 
 use crate::error::DatagoError;
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
@@ -75,7 +75,7 @@ pub(crate) trait Source: Send + Sync + Sized + 'static {
     }
 
     /// How many enumerated items may wait for a loading task.
-    fn queue_capacity(samples_buffer: usize) -> usize {
+    fn queue_capacity(&self, samples_buffer: usize) -> usize {
         samples_buffer * 2
     }
 }
@@ -119,7 +119,7 @@ pub(crate) fn launch<S: Source>(
 /// loading them into the returned engine's sample queue.
 fn start_engine<S: Source>(source: Arc<S>, samples_buffer: usize, limit: usize) -> DatagoEngine {
     // Both queues are bounded: every stage pauses once the reader stops pulling.
-    let (items_tx, items_rx) = kanal::bounded(S::queue_capacity(samples_buffer));
+    let (items_tx, items_rx) = kanal::bounded(source.queue_capacity(samples_buffer));
     let (samples_tx, samples_rx) = kanal::bounded(samples_buffer);
     let control = PipelineControl::new(samples_rx.clone());
 
@@ -146,7 +146,12 @@ fn start_engine<S: Source>(source: Arc<S>, samples_buffer: usize, limit: usize) 
                     async move { source.load(item).await }
                 },
             ))?;
-            debug!("{} source: {} samples delivered", S::NAME, report.delivered);
+            debug!(
+                "{} source: {} samples delivered, {} skipped",
+                S::NAME,
+                report.delivered,
+                report.skipped
+            );
             Ok(report.end)
         },
     );

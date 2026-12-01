@@ -36,6 +36,8 @@ pub(crate) enum WorkerEnd {
 
 pub(crate) struct WorkerReport {
     pub delivered: usize,
+    /// Completed loads that the source chose to skip.
+    pub skipped: usize,
     pub end: WorkerEnd,
 }
 
@@ -64,6 +66,7 @@ where
     let mut tasks = JoinSet::new();
     let mut input_finished = false;
     let mut delivered = 0;
+    let mut skipped = 0;
     // DATAGO_MAX_TASKS=0 historically means serial processing.
     let max_tasks = max_tasks.max(1);
     // A Kanal recv future can own an arriving message before its final poll.
@@ -96,7 +99,7 @@ where
                         }
                         delivered += 1;
                     }
-                    Some(Ok(Err(()))) => {} // Source logged the failed item; try another.
+                    Some(Ok(Err(()))) => skipped += 1,
                     Some(Err(error)) => return Err(format!("sample task failed: {error}")),
                     None => {}
                 }
@@ -116,7 +119,11 @@ where
 
     // Dropping the JoinSet aborts unfinished tasks. The owner can now retire
     // the feeder before waiting for runtime shutdown.
-    Ok(WorkerReport { delivered, end })
+    Ok(WorkerReport {
+        delivered,
+        skipped,
+        end,
+    })
 }
 
 #[cfg(test)]
@@ -174,6 +181,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(report.delivered, 5);
+        assert_eq!(report.skipped, 3);
         assert_eq!(report.end, WorkerEnd::LimitReached);
         assert_eq!(ids.len(), 5);
     }
@@ -228,6 +236,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(report.delivered, 0);
+        assert_eq!(report.skipped, 0);
         assert_eq!(report.end, WorkerEnd::Cancelled);
     }
 

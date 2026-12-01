@@ -414,6 +414,7 @@ async fn tasks_from_shards(
 }
 
 const DEFAULT_CONCURRENT_DOWNLOADS: usize = 8;
+const PREFETCH_ITEMS_PER_DOWNLOAD: usize = 16;
 
 /// Samples stored as groups of files in tar shards, streamed over HTTP.
 pub(crate) struct WebDatasetSource {
@@ -470,9 +471,9 @@ impl Source for WebDatasetSource {
         max_tasks_from_env(cpus).min(cpus * 4)
     }
 
-    fn queue_capacity(samples_buffer: usize) -> usize {
-        // Shards arrive in bursts: keep room for them even with a small buffer.
-        (samples_buffer * 2).max(128)
+    fn queue_capacity(&self, samples_buffer: usize) -> usize {
+        // Leave room for bursts from each shard even with a small output buffer.
+        (samples_buffer * 2).max(self.config.concurrent_downloads * PREFETCH_ITEMS_PER_DOWNLOAD)
     }
 }
 
@@ -493,6 +494,25 @@ mod tests {
 
     const SAMPLE_COUNT: usize = 16;
     const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn item_queue_scales_with_configured_downloads_and_output_buffer() {
+        let context = SourceContext {
+            image_transform: Arc::new(None),
+            encoding: ImageEncoding::default(),
+            max_connections: 16,
+        };
+        for (downloads, expected_capacity) in [(0, 128), (1, 16), (16, 256)] {
+            let config = serde_json::from_value(json!({
+                "url": "http://localhost/listing",
+                "concurrent_downloads": downloads,
+            }))
+            .unwrap();
+            let source = WebDatasetSource::new(config, &context).unwrap();
+            assert_eq!(source.queue_capacity(1), expected_capacity);
+            assert_eq!(source.queue_capacity(256), 512);
+        }
+    }
 
     fn shard(start: usize, end: usize) -> Vec<u8> {
         let mut jpeg = Cursor::new(Vec::new());
