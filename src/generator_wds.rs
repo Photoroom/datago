@@ -335,7 +335,7 @@ async fn tasks_from_shards(
 
             // Now submit all the tasks, making sure that not too many of them are in flight
             let mut tasks = tokio::task::JoinSet::new();
-            let mut count = 0;
+            let mut completed_shards = 0;
 
             info!("WDS: Using {} download tasks", config.concurrent_downloads);
 
@@ -365,7 +365,7 @@ async fn tasks_from_shards(
                             match res.map_err(|error| format!("shard task failed: {error}"))? {
                                 Ok(_) => {
                                     debug!("dispatch_shards: task completed successfully");
-                                    count += 1;
+                                    completed_shards += 1;
                                 }
                                 Err(e) => {
                                     // Logging as debug, could be that channels are closed
@@ -380,8 +380,6 @@ async fn tasks_from_shards(
                         }
                     }
                 }
-
-                count += 1;
             }
 
             // Consume all the remaining tasks
@@ -389,7 +387,7 @@ async fn tasks_from_shards(
                 match result.map_err(|error| format!("shard task failed: {error}"))? {
                     Ok(_) => {
                         debug!("dispatch_shards: task completed successfully");
-                        count += 1;
+                        completed_shards += 1;
                     }
                     Err(e) => {
                         debug!("dispatch_shards: task returned error: {e}");
@@ -399,10 +397,10 @@ async fn tasks_from_shards(
             }
 
             // Bookkeeping and report
-            if count == 0 {
-                warn!("No items found in the response");
+            if completed_shards == 0 {
+                warn!("No shards processed from the bucket");
             }
-            debug!("Served {count} items from the bucket");
+            debug!("Processed {completed_shards} shards from the bucket");
 
             Ok(())
         }
