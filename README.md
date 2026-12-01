@@ -381,11 +381,12 @@ Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
 metadata fails at startup; a slice that fails to decode is logged and skipped.
 
-Workers reading slices of the same compressed chunk share its decoded bytes.
-Each pass has a 16 MiB decoded-chunk cache for regular, unsharded arrays when
-the rank stride permits reuse. Single-sample chunks, chunks larger than the
-cache, and sharded arrays use direct subset reads. Each returned ndarray owns
-its slice independently of cache eviction.
+Each load task returns one slice. When concurrent tasks need the same eligible
+compressed chunk, one task decodes it and the others reuse the decoded bytes.
+Each pass can retain 16 MiB of decoded chunks for regular, unsharded arrays
+when the rank stride permits reuse. Single-sample chunks, chunks larger than
+the cache, and sharded arrays use direct subset reads. Returned ndarrays stay
+valid after cache eviction.
 
 #### Benchmark Zarr readers
 
@@ -394,12 +395,15 @@ using the Rust `zarrs` codec pipeline. The comparison packages are installed
 only for the benchmark invocation.
 
 ```bash
-uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 python/benchmark_zarr.py --chunk-samples 1
+for chunk_samples in 1 8; do
+  uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
+    python/benchmark_zarr.py --workers 8 --repeats 5 --chunk-samples "$chunk_samples"
+done
 ```
 
 The script generates a temporary, seeded 64 MiB Zarr v3 array and streams 512
-sequential `uint16` slices per reader. Try `--chunk-samples 8` to put eight
-samples in each compressed chunk. Each reader first checks every slice against
+sequential `uint16` slices per reader. The commands above compare one and eight
+samples per compressed chunk. Each reader first checks every slice against
 the generated values. Timed passes use a warm filesystem cache, reopen the
 array, and rotate reader order. The table gives median elapsed time, samples/s
 and decoded MiB/s over `--repeats` passes. `--workers` limits concurrent sample
