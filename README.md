@@ -179,6 +179,11 @@ The existing Rust `get_sample()` remains a compatibility wrapper: it logs failur
 and returns `None`. Use `try_get_sample()` when failure must be distinguished from
 normal exhaustion. Python propagates failures through its existing read methods.
 
+### Release notes: 2026.12.2
+
+- Stream a local Zarr array as read-only NumPy samples, one per leading-axis
+  index. See [the Zarr source example](#stream-a-local-zarr-array).
+
 ### Release notes: 2026.12.1
 
 - **Breaking change:** filesystem sample IDs are the plain image path
