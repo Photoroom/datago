@@ -13,10 +13,11 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. File, HTTP, and WebDataset sources support bounded buffering, cancellation,
+storage. The Zarr source returns each leading-axis slice of a local array as a
+read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
-![Datago organization](assets/447175851-2277afcb-8abf-4d17-b2db-dae27c6056d0.png)
+![DB, filesystem, WebDataset, or local Zarr feeds a bounded item queue. Rust workers load samples into a bounded buffer for Python.](assets/datago-pipeline.png)
 
 <details> <summary><strong>Use it</strong></summary>
 
