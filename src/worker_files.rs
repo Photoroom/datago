@@ -51,6 +51,7 @@ pub(crate) async fn pull_sample(
         .await
         .map_err(|error| error!("Failed to load image from path {}: {error}", path.display()))?;
     Ok(Sample {
+        array: None,
         id: path.to_string_lossy().into_owned(),
         source: "filesystem".to_string(),
         image: to_python_image_payload(image),

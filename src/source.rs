@@ -235,6 +235,7 @@ mod tests {
                 return Err(());
             }
             Ok(Sample {
+                array: None,
                 id: item.to_string(),
                 source: Self::NAME.into(),
                 image: PythonImagePayload::new(ImagePayload::default()),

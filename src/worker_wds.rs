@@ -78,6 +78,7 @@ pub(crate) async fn process_sample(
         }
     }
     Ok(Sample {
+        array: None,
         id,
         source: sample.name,
         image: to_python_image_payload(image),

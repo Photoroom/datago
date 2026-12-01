@@ -10,6 +10,7 @@ pub enum SourceType {
     Db,
     File,
     WebDataset,
+    Zarr,
     Invalid,
 }
 

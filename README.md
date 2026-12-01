@@ -344,6 +344,37 @@ for _ in range(10):
 
 </details>
 
+### Stream a local Zarr array
+
+Choose one numeric array in a local directory store. Each sample contains one
+leading-axis slice: for a `(time, level, y, x)` array, `sample.array` is a
+read-only NumPy ndarray of shape `(level, y, x)` with the original numeric
+precision. A one-dimensional array yields zero-dimensional ndarrays.
+
+```python
+import json
+from datago import DatagoClient
+
+client = DatagoClient(json.dumps({
+    "source_type": "zarr",
+    "source_config": {"store": "/data/weather.zarr", "array": "temperature"},
+    "samples_buffer_size": 4,
+    "limit": 100,
+}))
+while (sample := client.get_sample()) is not None:
+    print(sample.id, sample.array.shape, sample.array.dtype)
+```
+
+Use `"/"` for a root array. IDs identify the array path and index (for example
+`temperature/42` or `/42`); workers can finish out of order. Optional `rank`
+and `world_size` distribute indices round-robin. The converted dictionary API
+exposes the same ndarray under `"array"`, independent of `image_format`.
+
+The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
+Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
+16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
+metadata fails at startup; a slice that fails to decode is logged and skipped.
+
 ## Process images on the fly
 
 Datago can also process images on the fly, for instance to align different image payloads. This is done by adding an `image_config` to the configuration. The following example shows how to align different image payloads.

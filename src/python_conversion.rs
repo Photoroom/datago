@@ -30,6 +30,10 @@ pub fn sample_to_python_types(
     // depending on the requested format.
     let sample_dict = PyDict::new(py);
 
+    if let Some(array) = sample.array {
+        sample_dict.set_item("array", array.to_numpy(py)?)?;
+    }
+
     // Add basic fields
     sample_dict.set_item("id", sample.id)?;
     sample_dict.set_item("source", sample.source)?;
