@@ -4,9 +4,10 @@ use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zarrs::array::Array;
+use zarrs::array::{Array, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit};
 use zarrs::array_subset::ArraySubset;
 use zarrs::filesystem::FilesystemStore;
+use zarrs::storage::ReadableStorageTraits;
 
 #[derive(Deserialize)]
 pub(crate) struct Config {
@@ -20,8 +21,39 @@ pub(crate) struct Config {
 
 pub(crate) struct ZarrSource {
     config: Config,
-    array: Arc<Array<FilesystemStore>>,
+    array: Arc<Array<dyn ReadableStorageTraits>>,
+    cache: Option<Arc<ChunkCacheDecodedLruSizeLimit>>,
     dtype: String,
+}
+
+// Per-pass budget for retained decoded chunks, separate from in-flight samples.
+const CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn shared_chunk_cache(
+    array: &Arc<Array<dyn ReadableStorageTraits>>,
+    stride: usize,
+) -> Option<Arc<ChunkCacheDecodedLruSizeLimit>> {
+    // Preserve partial reads for sharded stores and avoid caching chunks that
+    // this rank only visits once. Check uniform chunk size before opting in.
+    if array.is_sharded()
+        || array.chunk_grid().create_metadata().name() != "regular"
+        || array.shape().contains(&0)
+        || array.codecs().bytes_to_bytes_codecs().is_empty()
+    {
+        return None;
+    }
+    let shape = array.chunk_shape(&vec![0; array.dimensionality()]).ok()?;
+    let size = shape
+        .iter()
+        .try_fold(array.data_type().fixed_size()? as u64, |bytes, dim| {
+            bytes.checked_mul(dim.get())
+        })?;
+    (shape[0].get().min(array.shape()[0]) > stride as u64 && size <= CACHE_BYTES).then(|| {
+        Arc::new(ChunkCacheDecodedLruSizeLimit::new(
+            array.clone(),
+            CACHE_BYTES,
+        ))
+    })
 }
 
 impl Source for ZarrSource {
@@ -33,7 +65,8 @@ impl Source for ZarrSource {
         check_partition(config.rank, config.world_size)?;
         let store = FilesystemStore::new(&config.store).map_err(|e| e.to_string())?;
         let path = format!("/{}", config.array.trim_matches('/'));
-        let array = Array::open(Arc::new(store), &path)
+        let store: Arc<dyn ReadableStorageTraits> = Arc::new(store);
+        let array = Array::open(store, &path)
             .map_err(|e| format!("cannot open {path} in {}: {e}", config.store.display()))?;
         if array.shape().is_empty() {
             return Err("array needs a leading sample axis".into());
@@ -56,9 +89,11 @@ impl Source for ZarrSource {
         ) {
             return Err(format!("unsupported array dtype {dtype}"));
         }
+        let array = Arc::new(array);
         Ok(Self {
+            cache: shared_chunk_cache(&array, config.world_size),
             config,
-            array: Arc::new(array),
+            array,
             dtype,
         })
     }
@@ -76,6 +111,7 @@ impl Source for ZarrSource {
 
     async fn load(&self, index: u64) -> Result<Sample, ()> {
         let array = self.array.clone();
+        let cache = self.cache.clone();
         let id = format!("{}/{}", self.config.array.trim_matches('/'), index);
         let data = tokio::task::spawn_blocking(move || {
             let mut ranges: Vec<_> = array.shape().iter().map(|&len| 0..len).collect();
@@ -83,7 +119,13 @@ impl Source for ZarrSource {
             if ranges.iter().any(|r| r.is_empty()) {
                 return Ok(Vec::new());
             }
-            let bytes = array.retrieve_array_subset(&ArraySubset::new_with_ranges(&ranges))?;
+            let subset = ArraySubset::new_with_ranges(&ranges);
+            let bytes = match cache {
+                Some(cache) => {
+                    Arc::unwrap_or_clone(cache.retrieve_array_subset(&subset, &Default::default())?)
+                }
+                None => array.retrieve_array_subset(&subset)?,
+            };
             Ok::<_, zarrs::array::ArrayError>(bytes.into_fixed()?.into_owned())
         })
         .await;
@@ -112,5 +154,51 @@ impl Source for ZarrSource {
             duplicate_state: 0,
             latents: Default::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zarrs::array::{codec::ZstdCodec, ArrayBuilder, DataType};
+    use zarrs::storage::{
+        storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter, store::MemoryStore,
+    };
+
+    #[tokio::test]
+    async fn concurrent_slices_read_each_shared_chunk_once() {
+        let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
+            MemoryStore::new(),
+        )));
+        let writer = ArrayBuilder::new(vec![8], vec![4], DataType::UInt8, 0u8)
+            .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(1, false))])
+            .build(store.clone(), "/")
+            .unwrap();
+        writer.store_metadata().unwrap();
+        writer.store_chunk_elements(&[0], &[1u8, 2, 3, 4]).unwrap();
+        writer.store_chunk_elements(&[1], &[5u8, 6, 7, 8]).unwrap();
+
+        let backend: Arc<dyn ReadableStorageTraits> = store.clone();
+        let array = Arc::new(Array::open(backend, "/").unwrap());
+        let source = ZarrSource {
+            config: Config {
+                store: PathBuf::default(),
+                array: "/".into(),
+                rank: 0,
+                world_size: 1,
+            },
+            cache: shared_chunk_cache(&array, 1),
+            array,
+            dtype: "uint8".into(),
+        };
+        store.reset();
+        let samples = futures::future::join_all((0..8).map(|i| source.load(i))).await;
+        for (i, sample) in samples.into_iter().enumerate() {
+            assert_eq!(
+                sample.unwrap().array.unwrap().data.as_slice(),
+                &[i as u8 + 1]
+            );
+        }
+        assert_eq!(store.reads(), 2);
     }
 }

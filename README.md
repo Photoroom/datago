@@ -381,6 +381,12 @@ Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
 metadata fails at startup; a slice that fails to decode is logged and skipped.
 
+Workers reading slices of the same compressed chunk share its decoded bytes.
+Each pass has a 16 MiB decoded-chunk cache for regular, unsharded arrays when
+the rank stride permits reuse. Single-sample chunks, chunks larger than the
+cache, and sharded arrays use direct subset reads. Each returned ndarray owns
+its slice independently of cache eviction.
+
 #### Benchmark Zarr readers
 
 From the checkout, compare Datago with TensorStore, Zarr-Python, and Zarr-Python
@@ -406,11 +412,12 @@ The benchmark sets `DATAGO_MAX_TASKS` from that flag (default 4). In an
 application, the Zarr reader defaults to the available logical CPU count when
 the variable is unset.
 
-On a Ryzen 9 5900HX (8 physical cores), 8 tasks delivered 34,994 samples/s
+On a Ryzen 9 5900HX (8 physical cores), 8 tasks delivered 34,313 samples/s
 with one sample per chunk, within 6% of the peak at 12 tasks. With eight
-samples per chunk, throughput peaked at 8 tasks (2,794 samples/s) and fell
-to 2,170 at 16. These are medians of seven warm-cache passes with the output
-buffer held at 16 samples. Use your own chunk layout when tuning.
+samples per chunk, try more in-flight slices so workers can decode different
+chunks concurrently: 8, 16, and 32 tasks delivered 5,677, 10,888, and 15,139
+samples/s respectively. These are medians of seven warm-cache passes with the
+output buffer held at 16 samples. Use your own chunk layout when tuning.
 
 ## Process images on the fly
 
