@@ -399,6 +399,19 @@ array, and rotate reader order. The table gives median elapsed time, samples/s
 and decoded MiB/s over `--repeats` passes. `--workers` limits concurrent sample
 requests; each library uses its defaults for internal codec and I/O threads.
 
+For local Zarr reads, start with one in-flight load per **physical CPU core**
+available to the process. On an 8-core CPU with 16 hardware threads, try
+`DATAGO_MAX_TASKS=8` in your application or `--workers 8` in this benchmark.
+The benchmark sets `DATAGO_MAX_TASKS` from that flag (default 4). In an
+application, the Zarr reader defaults to the available logical CPU count when
+the variable is unset.
+
+On a Ryzen 9 5900HX (8 physical cores), 8 tasks delivered 34,994 samples/s
+with one sample per chunk, within 6% of the peak at 12 tasks. With eight
+samples per chunk, throughput peaked at 8 tasks (2,794 samples/s) and fell
+to 2,170 at 16. These are medians of seven warm-cache passes with the output
+buffer held at 16 samples. Use your own chunk layout when tuning.
+
 ## Process images on the fly
 
 Datago can also process images on the fly, for instance to align different image payloads. This is done by adding an `image_config` to the configuration. The following example shows how to align different image payloads.
