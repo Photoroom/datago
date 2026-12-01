@@ -13,11 +13,11 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. The Zarr source returns each leading-axis slice of a local array as a
+storage. The Zarr source **(alpha)** returns each leading-axis slice of a local array as a
 read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
-![DB, filesystem, WebDataset, or local Zarr feeds a bounded item queue. Rust workers load samples into a bounded buffer for Python.](assets/datago-pipeline.png)
+![The selected source feeds a bounded queue. Multiple Rust workers load samples concurrently into a shared buffer. Python releases the GIL while waiting for the next sample.](assets/datago-pipeline.png)
 
 <details> <summary><strong>Use it</strong></summary>
 
@@ -182,7 +182,7 @@ normal exhaustion. Python propagates failures through its existing read methods.
 
 ### Release notes: 2026.12.2
 
-- Stream a local Zarr array as read-only NumPy samples, one per leading-axis
+- **Zarr support (alpha):** Stream a local Zarr array as read-only NumPy samples, one per leading-axis
   index. See [the Zarr source example](#stream-a-local-zarr-array).
 
 ### Release notes: 2026.12.1
@@ -352,7 +352,7 @@ for _ in range(10):
 
 ### Stream a local Zarr array
 
-Choose one numeric array in a local directory store. Each sample contains one
+**Alpha support.** Choose one numeric array in a local directory store. Each sample contains one
 leading-axis slice: for a `(time, level, y, x)` array, `sample.array` is a
 read-only NumPy ndarray of shape `(level, y, x)` with the original numeric
 precision. A one-dimensional array yields zero-dimensional ndarrays.
