@@ -375,6 +375,24 @@ Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
 metadata fails at startup; a slice that fails to decode is logged and skipped.
 
+#### Benchmark Zarr readers
+
+From the checkout, compare Datago with TensorStore, Zarr-Python, and Zarr-Python
+using the Rust `zarrs` codec pipeline. The comparison packages are installed
+only for the benchmark invocation.
+
+```bash
+uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 python/benchmark_zarr.py --chunk-samples 1
+```
+
+The script generates a temporary, seeded 64 MiB Zarr v3 array and streams 512
+sequential `uint16` slices per reader. Try `--chunk-samples 8` to put eight
+samples in each compressed chunk. Each reader first checks every slice against
+the generated values. Timed passes use a warm filesystem cache, reopen the
+array, and rotate reader order. The table gives median elapsed time, samples/s
+and decoded MiB/s over `--repeats` passes. `--workers` limits concurrent sample
+requests; each library uses its defaults for internal codec and I/O threads.
+
 ## Process images on the fly
 
 Datago can also process images on the fly, for instance to align different image payloads. This is done by adding an `image_config` to the configuration. The following example shows how to align different image payloads.
