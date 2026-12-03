@@ -1,5 +1,7 @@
+use crate::disk_cache::{CachedSourceConfig, DiskCache};
+use crate::http_client::HttpSourceContext;
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
-use crate::source::{check_partition, default_world_size, LoadError, Source, SourceContext};
+use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::worker_http;
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
 use log::{debug, warn};
@@ -399,26 +401,30 @@ async fn pull_and_dispatch_pages(
 /// one download per image, mask or latent.
 pub(crate) struct DbSource {
     config: SourceDBConfig,
+    cache: Option<Arc<DiskCache>>,
     http: Arc<SharedClient>,
     image_transform: Arc<Option<ARAwareTransform>>,
     encoding: ImageEncoding,
     retries: u8,
 }
 
-impl Source for DbSource {
+impl Source<HttpSourceContext<'_>> for DbSource {
     const NAME: &'static str = "DB";
-    type Config = SourceDBConfig;
+    type Config = CachedSourceConfig<SourceDBConfig>;
     /// The metadata of one sample, as returned by the API.
     type Item = serde_json::Value;
 
-    fn new(config: Self::Config, context: &SourceContext) -> Result<Self, String> {
-        check_partition(config.rank, config.world_size)?;
+    fn new(options: Self::Config, context: &HttpSourceContext<'_>) -> Result<Self, String> {
+        check_partition(options.source.rank, options.source.world_size)?;
+        let cache = options.cache(context.job_cache, Some("db"))?;
+        let config = options.source;
         Ok(Self {
+            cache,
             config,
             // Metadata pages and payload downloads share one connection budget.
-            http: Arc::new(new_shared_client(context.max_connections)),
-            image_transform: context.image_transform.clone(),
-            encoding: context.encoding,
+            http: Arc::new(new_shared_client(context.settings.max_connections)),
+            image_transform: context.settings.image_transform.clone(),
+            encoding: context.settings.encoding,
             retries: max_retries_from_env(),
         })
     }
@@ -429,7 +435,8 @@ impl Source for DbSource {
 
     async fn load(&self, item: Self::Item) -> Result<Sample, LoadError> {
         worker_http::pull_sample(
-            self.http.clone(),
+            &self.http,
+            self.cache.as_ref(),
             item,
             self.image_transform.clone(),
             self.retries,
@@ -668,11 +675,15 @@ mod tests {
             world_size: 1,
         };
 
-        let context = SourceContext {
-            image_transform: Arc::new(None),
-            encoding: ImageEncoding::default(),
-            max_connections: 1,
+        let context = HttpSourceContext {
+            settings: &crate::source::SourceContext {
+                image_transform: Arc::new(None),
+                encoding: ImageEncoding::default(),
+                max_connections: 1,
+            },
+            job_cache: &Default::default(),
         };
+        let config = serde_json::from_value(serde_json::json!(config)).unwrap();
         assert_eq!(
             DbSource::new(config, &context).err().unwrap(),
             "rank 2 must be less than world_size 1"

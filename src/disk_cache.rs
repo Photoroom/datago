@@ -1,12 +1,45 @@
 //! A client-owned, byte-bounded cache for immutable objects.
 use bytes::Bytes;
 use lru::LruCache;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use tempfile::tempfile_in;
+
+/// Cache settings live beside the source's existing JSON fields.
+#[derive(Deserialize)]
+pub(crate) struct CachedSourceConfig<T> {
+    #[serde(flatten)]
+    pub source: T,
+    cache_dir: Option<PathBuf>,
+    cache_max_bytes: Option<NonZeroUsize>,
+}
+
+impl<T> CachedSourceConfig<T> {
+    pub fn cache(
+        &self,
+        job: &JobCache,
+        scope: Option<&str>,
+    ) -> Result<Option<Arc<DiskCache>>, String> {
+        match (&self.cache_dir, self.cache_max_bytes) {
+            (None, None) => Ok(None),
+            (Some(dir), Some(size)) => {
+                let scope = scope.ok_or("cache_dir requires a remote store")?;
+                Ok(job
+                    .open(scope, dir, size.get())
+                    .inspect_err(|e| {
+                        log::warn!("could not open disk cache in {}: {e}", dir.display());
+                    })
+                    .ok())
+            }
+            _ => Err("set both cache_dir and cache_max_bytes".into()),
+        }
+    }
+}
 
 /// Keep a cache across passes of one client. A different store or budget starts cold.
 #[derive(Default)]
@@ -44,21 +77,23 @@ struct Index {
     pending_bytes: usize,
     files: LruCache<String, (Arc<fs::File>, usize)>,
     bytes: usize,
+    reserved: usize,
 }
 
 impl DiskCache {
     fn new(store: &str, dir: &Path, max_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let writer_dir = dir.to_owned();
         let index = Arc::new(Mutex::new(Index {
             pending: HashMap::new(),
             pending_bytes: 0,
             files: LruCache::unbounded(),
             bytes: 0,
+            reserved: 0,
         }));
         // At most one object can wait behind the active write.
         let (writes, reads) = mpsc::sync_channel(1);
         let writer_index = index.clone();
+        let writer_dir = dir.to_owned();
         std::thread::Builder::new()
             .name("datago-cache".into())
             .spawn(move || write_objects(writer_dir, max_bytes, writer_index, reads))?;
@@ -82,6 +117,26 @@ impl DiskCache {
         drop(index);
         let mut bytes = Vec::with_capacity(size);
         (file.read_to_end(&mut bytes).ok()? == size).then(|| bytes.into())
+    }
+
+    pub(crate) fn open_file(&self, key: &str) -> Option<CachedReader> {
+        let mut index = self.index.lock().unwrap();
+        let (file, size) = index.files.get(key)?;
+        (file.metadata().ok()?.len() == *size as u64).then(|| CachedReader::new(file.clone()))
+    }
+
+    pub(crate) fn remove_file(&self, key: &str) {
+        let mut index = self.index.lock().unwrap();
+        if let Some((_, size)) = index.files.pop(key) {
+            index.bytes -= size;
+        }
+    }
+
+    pub(crate) fn stage(&self, length: Option<u64>) -> Option<CacheFile> {
+        if length.is_some_and(|len| len > self.max_bytes as u64) {
+            return None;
+        }
+        CacheFile::new(&self.dir, self.index.clone(), self.max_bytes).ok()
     }
 
     pub(crate) fn insert(&self, key: &str, bytes: Bytes) {
@@ -128,6 +183,61 @@ impl Read for CachedReader {
     }
 }
 
+/// A download becomes visible only after its consumer validates and publishes it.
+pub(crate) struct CacheFile {
+    file: Option<fs::File>,
+    index: Arc<Mutex<Index>>,
+    max_bytes: usize,
+    size: usize,
+}
+
+impl CacheFile {
+    fn new(dir: &Path, index: Arc<Mutex<Index>>, max_bytes: usize) -> io::Result<Self> {
+        Ok(Self {
+            file: Some(tempfile_in(dir)?),
+            index,
+            max_bytes,
+            size: 0,
+        })
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        let mut index = self.index.lock().unwrap();
+        if bytes.len() > self.max_bytes - index.reserved {
+            return Ok(false);
+        }
+        while index.bytes > self.max_bytes - index.reserved - bytes.len() {
+            let (_, (_, size)) = index.files.pop_lru().unwrap();
+            index.bytes -= size;
+        }
+        index.reserved += bytes.len();
+        self.size += bytes.len();
+        drop(index);
+        self.file.as_mut().unwrap().write_all(bytes)?;
+        Ok(true)
+    }
+
+    pub(crate) fn publish(mut self, key: String) {
+        if self.size == 0 {
+            return;
+        }
+        let mut index = self.index.lock().unwrap();
+        let file = Arc::new(self.file.take().unwrap());
+        if let Some((_, old_size)) = index.files.put(key, (file, self.size)) {
+            index.bytes -= old_size;
+        }
+        index.bytes += self.size;
+        index.reserved -= self.size;
+        self.size = 0;
+    }
+}
+
+impl Drop for CacheFile {
+    fn drop(&mut self) {
+        self.index.lock().unwrap().reserved -= self.size;
+    }
+}
+
 fn write_objects(
     dir: PathBuf,
     max_bytes: usize,
@@ -135,31 +245,18 @@ fn write_objects(
     writes: mpsc::Receiver<(String, Bytes)>,
 ) {
     for (key, bytes) in writes {
-        let size = bytes.len();
-        {
-            let mut index = index.lock().unwrap();
-            if let Some((_, old_size)) = index.files.pop(&key) {
-                index.bytes -= old_size;
+        let result = CacheFile::new(&dir, index.clone(), max_bytes).and_then(|mut file| {
+            if file.append(&bytes)? {
+                file.publish(key.clone());
             }
-            while index.bytes > max_bytes - size {
-                let (_, (_, evicted)) = index.files.pop_lru().unwrap();
-                index.bytes -= evicted;
-            }
-        }
-        let result = tempfile_in(&dir).and_then(|mut file| {
-            file.write_all(&bytes)?;
-            Ok(Arc::new(file))
+            Ok(())
         });
+        if let Err(error) = result {
+            log::warn!("could not write disk cache entry: {error}");
+        }
         let mut index = index.lock().unwrap();
         index.pending.remove(&key);
-        index.pending_bytes -= size;
-        match result {
-            Ok(file) => {
-                index.files.put(key, (file, size));
-                index.bytes += size;
-            }
-            Err(error) => log::warn!("could not cache {key}: {error}"),
-        }
+        index.pending_bytes -= bytes.len();
     }
 }
 
@@ -167,6 +264,22 @@ fn write_objects(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn concurrent_downloads_share_the_disk_budget_and_cancel_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new("fixture", dir.path(), 5).unwrap();
+        let mut first = cache.stage(None).unwrap();
+        let mut second = cache.stage(None).unwrap();
+        assert!(first.append(b"abc").unwrap());
+        assert!(!second.append(b"123").unwrap());
+        assert!(cache.open_file("shard").is_none());
+        drop(first);
+        assert!(second.append(b"12345").unwrap());
+        second.publish("shard".into());
+        assert_eq!(cache.get("shard").unwrap(), &b"12345"[..]);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
 
     #[test]
     fn evicts_by_bytes_and_recency_and_recovers_a_truncated_file() {
