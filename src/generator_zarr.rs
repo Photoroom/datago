@@ -1,15 +1,18 @@
 //! Read a Zarr array as one sample or one sample per leading-axis index.
-use crate::source::{check_partition, default_world_size, LoadError, Source, SourceContext};
+use crate::disk_cache::{DiskCache, JobCache};
+use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use rand::Rng;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use zarrs::array::{Array, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit};
 use zarrs::array_subset::ArraySubset;
 use zarrs::filesystem::FilesystemStore;
-use zarrs::storage::byte_range::ByteRangeIterator;
+use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
 use zarrs::storage::storage_adapter::async_to_sync::{
     AsyncToSyncBlockOn, AsyncToSyncStorageAdapter,
 };
@@ -25,6 +28,8 @@ pub(crate) struct Config {
     array: String,
     #[serde(default = "default_whole_array")]
     whole_array: bool,
+    cache_dir: Option<PathBuf>,
+    cache_max_bytes: Option<NonZeroUsize>,
     #[serde(default)]
     random_sampling: bool,
     #[serde(default)]
@@ -83,15 +88,15 @@ fn shared_chunk_cache(
     })
 }
 
-impl Source for ZarrSource {
+impl Source<JobCache> for ZarrSource {
     const NAME: &'static str = "zarr";
     type Config = Config;
     type Item = u64;
 
-    fn new(config: Config, _: &SourceContext) -> Result<Self, String> {
+    fn new(config: Config, job: &JobCache) -> Result<Self, String> {
         check_partition(config.rank, config.world_size)?;
         let path = format!("/{}", config.array.trim_matches('/'));
-        let store = open_store(&config.store)
+        let store = open_store(&config, job)
             .map_err(|e| format!("cannot open store {}: {e}", config.store))?;
         let storage_failure = Arc::new(OnceLock::new());
         let store: ReadableStorage = if config.store.starts_with("s3://") {
@@ -235,8 +240,20 @@ impl Source for ZarrSource {
     }
 }
 
-fn open_store(location: &str) -> Result<ReadableStorage, Box<dyn std::error::Error>> {
+fn open_store(
+    config: &Config,
+    job: &JobCache,
+) -> Result<ReadableStorage, Box<dyn std::error::Error>> {
+    let location = &config.store;
+    let settings = match (&config.cache_dir, config.cache_max_bytes) {
+        (None, None) => None,
+        (Some(dir), Some(size)) => Some((dir, size.get())),
+        _ => return Err("set both cache_dir and cache_max_bytes".into()),
+    };
     if !location.starts_with("s3://") {
+        if settings.is_some() {
+            return Err("cache_dir requires an S3 store".into());
+        }
         return Ok(Arc::new(FilesystemStore::new(location)?));
     }
     let url = url::Url::parse(location)?;
@@ -249,10 +266,54 @@ fn open_store(location: &str) -> Result<ReadableStorage, Box<dyn std::error::Err
         .worker_threads(1)
         .enable_all()
         .build()?;
-    Ok(Arc::new(AsyncToSyncStorageAdapter::new(
+    let store: ReadableStorage = Arc::new(AsyncToSyncStorageAdapter::new(
         Arc::new(store),
         S3Runtime(Some(runtime)),
-    )))
+    ));
+    if let Some((dir, size)) = settings {
+        match job.open(location, dir, size) {
+            Ok(cache) => return Ok(Arc::new(CachedStore { store, cache })),
+            Err(error) => log::warn!("could not open disk cache in {}: {error}", dir.display()),
+        }
+    }
+    Ok(store)
+}
+
+struct CachedStore {
+    store: ReadableStorage,
+    cache: Arc<DiskCache>,
+}
+
+impl ReadableStorageTraits for CachedStore {
+    fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        ranges: ByteRangeIterator<'a>,
+    ) -> Result<MaybeBytesIterator<'a>, StorageError> {
+        let mut ranges = ranges.peekable();
+        let first = ranges.next();
+        if first != Some(ByteRange::FromStart(0, None)) || ranges.peek().is_some() {
+            return self
+                .store
+                .get_partial_many(key, Box::new(first.into_iter().chain(ranges)));
+        }
+        let bytes = match self.cache.get(key.as_str()) {
+            Some(bytes) => Some(bytes),
+            None => self
+                .store
+                .get(key)?
+                .inspect(|bytes| self.cache.insert(key.as_str(), bytes.clone())),
+        };
+        Ok(bytes.map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _))
+    }
+
+    fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        self.store.size_key(key)
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        self.store.supports_get_partial()
+    }
 }
 
 // Record errors at the store boundary: codecs and the shared chunk cache can
@@ -338,6 +399,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disk_cache_preserves_shard_ranges() {
+        use zarrs::storage::WritableStorageTraits;
+        let remote = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
+            MemoryStore::new(),
+        )));
+        let key = StoreKey::try_from("shard").unwrap();
+        remote
+            .set(&key, (0u8..100).collect::<Vec<_>>().into())
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = CachedStore {
+            store: remote.clone(),
+            cache: JobCache::default()
+                .open("fixture", dir.path(), 1024)
+                .unwrap(),
+        };
+        let ranges = [ByteRange::from(3..5), ByteRange::Suffix(1)];
+        let bytes: Vec<_> = store
+            .get_partial_many(&key, Box::new(ranges.into_iter()))
+            .unwrap()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(bytes[0].as_ref(), [3, 4]);
+        assert_eq!(bytes[1].as_ref(), [99]);
+        assert_eq!(remote.bytes_read(), 3);
+        assert!(store.cache.get(key.as_str()).is_none());
+    }
+
     #[tokio::test]
     async fn concurrent_slices_read_each_shared_chunk_once() {
         let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
@@ -356,6 +447,8 @@ mod tests {
         let source = ZarrSource {
             config: Config {
                 store: String::new(),
+                cache_dir: None,
+                cache_max_bytes: None,
                 array: "/".into(),
                 whole_array: false,
                 random_sampling: false,

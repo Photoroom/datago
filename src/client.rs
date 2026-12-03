@@ -68,6 +68,7 @@ pub struct DatagoClient {
     pub jpeg_quality: u8,
     pub image_format: ImageFormat,
 
+    zarr_cache: crate::disk_cache::JobCache,
     state: Mutex<ClientState>,
 
     config_error: Option<String>,
@@ -116,6 +117,7 @@ impl DatagoClient {
                     encode_format,
                     jpeg_quality,
                     image_format: config.image_format,
+                    zarr_cache: Default::default(),
                     state: Mutex::new(ClientState {
                         lifecycle: ClientLifecycle::Idle,
                         generation: 0,
@@ -135,6 +137,7 @@ impl DatagoClient {
                 encode_format: crate::image_processing::EncodeFormat::default(),
                 jpeg_quality: 92,
                 image_format: ImageFormat::default(),
+                zarr_cache: Default::default(),
                 state: Mutex::new(ClientState {
                     lifecycle: ClientLifecycle::Idle,
                     generation: 0,
@@ -205,7 +208,14 @@ impl DatagoClient {
             return Err(DatagoError::Configuration(error.clone()));
         }
         let engine = match self.source_type {
-            SourceType::Zarr => self.launch::<crate::generator_zarr::ZarrSource>(),
+            SourceType::Zarr => {
+                source::launch_with_context::<crate::generator_zarr::ZarrSource, _>(
+                    &self.source_config,
+                    &self.zarr_cache,
+                    self.samples_buffer,
+                    self.limit,
+                )
+            }
             SourceType::File => self.launch::<FileSource>(),
             SourceType::Db => self.launch::<DbSource>(),
             SourceType::WebDataset => self.launch::<WebDatasetSource>(),
