@@ -1,19 +1,24 @@
-//! Read a local Zarr array as one sample or one sample per leading-axis index.
+//! Read a Zarr array as one sample or one sample per leading-axis index.
 use crate::source::{check_partition, default_world_size, Source, SourceContext};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use rand::Rng;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
 use std::sync::Arc;
 use zarrs::array::{Array, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit};
 use zarrs::array_subset::ArraySubset;
 use zarrs::filesystem::FilesystemStore;
-use zarrs::storage::ReadableStorageTraits;
+use zarrs::storage::storage_adapter::async_to_sync::{
+    AsyncToSyncBlockOn, AsyncToSyncStorageAdapter,
+};
+use zarrs::storage::{ReadableStorage, ReadableStorageTraits};
+use zarrs_object_store::object_store::{aws::AmazonS3Builder, path::Path, prefix::PrefixStore};
+use zarrs_object_store::AsyncObjectStore;
 
 #[derive(Deserialize)]
 pub(crate) struct Config {
-    store: PathBuf,
+    store: String,
     array: String,
     #[serde(default = "default_whole_array")]
     whole_array: bool,
@@ -81,11 +86,11 @@ impl Source for ZarrSource {
 
     fn new(config: Config, _: &SourceContext) -> Result<Self, String> {
         check_partition(config.rank, config.world_size)?;
-        let store = FilesystemStore::new(&config.store).map_err(|e| e.to_string())?;
         let path = format!("/{}", config.array.trim_matches('/'));
-        let store: Arc<dyn ReadableStorageTraits> = Arc::new(store);
+        let store = open_store(&config.store)
+            .map_err(|e| format!("cannot open store {}: {e}", config.store))?;
         let array = Array::open(store, &path)
-            .map_err(|e| format!("cannot open {path} in {}: {e}", config.store.display()))?;
+            .map_err(|e| format!("cannot open {path} in {}: {e}", config.store))?;
         if !config.whole_array && array.shape().is_empty() {
             return Err("array needs a leading sample axis".into());
         }
@@ -206,6 +211,43 @@ impl Source for ZarrSource {
     }
 }
 
+fn open_store(location: &str) -> Result<ReadableStorage, Box<dyn std::error::Error>> {
+    if !location.starts_with("s3://") {
+        return Ok(Arc::new(FilesystemStore::new(location)?));
+    }
+    let url = url::Url::parse(location)?;
+    let bucket = AmazonS3Builder::from_env()
+        .with_bucket_name(url.host_str().ok_or("S3 URI needs a bucket name")?)
+        .build()?;
+    let prefix = Path::from_url_path(url.path())?;
+    let store = AsyncObjectStore::new(PrefixStore::new(bucket, prefix));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    Ok(Arc::new(AsyncToSyncStorageAdapter::new(
+        Arc::new(store),
+        S3Runtime(Some(runtime)),
+    )))
+}
+
+// A single I/O thread drives S3 requests from the synchronous Zarr decoder.
+struct S3Runtime(Option<tokio::runtime::Runtime>);
+
+impl AsyncToSyncBlockOn for S3Runtime {
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let _guard = self.0.as_ref().unwrap().enter();
+        futures::executor::block_on(future)
+    }
+}
+
+impl Drop for S3Runtime {
+    fn drop(&mut self) {
+        // The last reader can be dropped inside the worker runtime.
+        self.0.take().unwrap().shutdown_background();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,7 +295,7 @@ mod tests {
         let array = Arc::new(Array::open(backend, "/").unwrap());
         let source = ZarrSource {
             config: Config {
-                store: PathBuf::default(),
+                store: String::new(),
                 array: "/".into(),
                 whole_array: false,
                 random_sampling: false,

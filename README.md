@@ -13,7 +13,7 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. The Zarr source **(alpha)** returns a whole local array or each leading-axis slice as a
+storage. The Zarr source **(alpha)** returns a whole local or S3-backed array or each leading-axis slice as a
 read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
@@ -345,9 +345,9 @@ for _ in range(10):
 
 </details>
 
-### Stream a local Zarr array
+### Stream a Zarr array
 
-**Alpha support.** Choose one numeric array in a local directory store. By default,
+**Alpha support.** Choose one numeric array in a local directory or an S3 bucket. By default,
 the reader returns the entire array as one read-only NumPy ndarray with its original
 shape and dtype. For example, a four-channel OME-Zarr image at level `0` yields one
 `(4, height, width)` sample.
@@ -365,6 +365,10 @@ client = DatagoClient(json.dumps({
 sample = client.get_sample()
 print(sample.id, sample.array.shape, sample.array.dtype)
 ```
+
+For S3, set `store` to a URI such as `s3://my-bucket/data/weather.zarr` and keep
+`array` relative to that prefix. The reader uses AWS credentials from the environment
+or an IAM role. Set `AWS_REGION` to the bucket's region.
 
 Use `"/"` for a root array. In whole-array mode the sample ID is the array path
 (for example `/0` or `/`). With distributed loading, only rank 0 receives that sample.
