@@ -1,4 +1,4 @@
-//! Read a local Zarr array one leading-axis index at a time.
+//! Read a local Zarr array as one sample or one sample per leading-axis index.
 use crate::source::{check_partition, default_world_size, Source, SourceContext};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use serde::Deserialize;
@@ -13,10 +13,16 @@ use zarrs::storage::ReadableStorageTraits;
 pub(crate) struct Config {
     store: PathBuf,
     array: String,
+    #[serde(default = "default_whole_array")]
+    whole_array: bool,
     #[serde(default)]
     rank: usize,
     #[serde(default = "default_world_size")]
     world_size: usize,
+}
+
+fn default_whole_array() -> bool {
+    true
 }
 
 pub(crate) struct ZarrSource {
@@ -68,7 +74,7 @@ impl Source for ZarrSource {
         let store: Arc<dyn ReadableStorageTraits> = Arc::new(store);
         let array = Array::open(store, &path)
             .map_err(|e| format!("cannot open {path} in {}: {e}", config.store.display()))?;
-        if array.shape().is_empty() {
+        if !config.whole_array && array.shape().is_empty() {
             return Err("array needs a leading sample axis".into());
         }
         let dtype = array.data_type().name();
@@ -90,8 +96,13 @@ impl Source for ZarrSource {
             return Err(format!("unsupported array dtype {dtype}"));
         }
         let array = Arc::new(array);
+        let cache = if config.whole_array {
+            None
+        } else {
+            shared_chunk_cache(&array, config.world_size)
+        };
         Ok(Self {
-            cache: shared_chunk_cache(&array, config.world_size),
+            cache,
             config,
             array,
             dtype,
@@ -99,9 +110,12 @@ impl Source for ZarrSource {
     }
 
     async fn enumerate(&self, items: kanal::Sender<u64>) -> Result<(), String> {
-        for index in
-            (self.config.rank as u64..self.array.shape()[0]).step_by(self.config.world_size)
-        {
+        let count = if self.config.whole_array {
+            1
+        } else {
+            self.array.shape()[0]
+        };
+        for index in (self.config.rank as u64..count).step_by(self.config.world_size) {
             if items.as_async().send(index).await.is_err() {
                 break;
             }
@@ -112,14 +126,23 @@ impl Source for ZarrSource {
     async fn load(&self, index: u64) -> Result<Sample, ()> {
         let array = self.array.clone();
         let cache = self.cache.clone();
-        let id = format!("{}/{}", self.config.array.trim_matches('/'), index);
-        let data = tokio::task::spawn_blocking(move || {
+        let path = self.config.array.trim_matches('/');
+        let (id, shape, subset) = if self.config.whole_array {
+            (format!("/{path}"), array.shape(), array.subset_all())
+        } else {
             let mut ranges: Vec<_> = array.shape().iter().map(|&len| 0..len).collect();
             ranges[0] = index..index + 1;
-            if ranges.iter().any(|r| r.is_empty()) {
+            (
+                format!("{path}/{index}"),
+                &array.shape()[1..],
+                ArraySubset::new_with_ranges(&ranges),
+            )
+        };
+        let shape = shape.to_vec();
+        let data = tokio::task::spawn_blocking(move || {
+            if subset.is_empty() {
                 return Ok(Vec::new());
             }
-            let subset = ArraySubset::new_with_ranges(&ranges);
             let bytes = match cache {
                 Some(cache) => {
                     Arc::unwrap_or_clone(cache.retrieve_array_subset(&subset, &Default::default())?)
@@ -142,7 +165,7 @@ impl Source for ZarrSource {
             source: Self::NAME.into(),
             array: Some(ArrayPayload {
                 data: Arc::new(bytes),
-                shape: self.array.shape()[1..].into(),
+                shape,
                 dtype: self.dtype.clone(),
             }),
             image: PythonImagePayload::new(ImagePayload::default()),
@@ -184,6 +207,7 @@ mod tests {
             config: Config {
                 store: PathBuf::default(),
                 array: "/".into(),
+                whole_array: false,
                 rank: 0,
                 world_size: 1,
             },

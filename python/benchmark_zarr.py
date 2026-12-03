@@ -24,7 +24,11 @@ async def read_pass(reader, store, count, workers, consume):
             json.dumps(
                 {
                     "source_type": "zarr",
-                    "source_config": {"store": str(store), "array": "/"},
+                    "source_config": {
+                        "store": str(store),
+                        "array": "/",
+                        "whole_array": False,
+                    },
                     "limit": count,
                     "samples_buffer_size": workers,
                 }

@@ -13,7 +13,7 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. The Zarr source **(alpha)** returns each leading-axis slice of a local array as a
+storage. The Zarr source **(alpha)** returns a whole local array or each leading-axis slice as a
 read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
@@ -347,10 +347,10 @@ for _ in range(10):
 
 ### Stream a local Zarr array
 
-**Alpha support.** Choose one numeric array in a local directory store. Each sample contains one
-leading-axis slice: for a `(time, level, y, x)` array, `sample.array` is a
-read-only NumPy ndarray of shape `(level, y, x)` with the original numeric
-precision. A one-dimensional array yields zero-dimensional ndarrays.
+**Alpha support.** Choose one numeric array in a local directory store. By default,
+the reader returns the entire array as one read-only NumPy ndarray with its original
+shape and dtype. For example, a four-channel OME-Zarr image at level `0` yields one
+`(4, height, width)` sample.
 
 ```python
 import json
@@ -358,25 +358,29 @@ from datago import DatagoClient
 
 client = DatagoClient(json.dumps({
     "source_type": "zarr",
-    "source_config": {"store": "/data/weather.zarr", "array": "temperature"},
-    "samples_buffer_size": 4,
-    "limit": 100,
+    "source_config": {"store": "/data/image.ome.zarr", "array": "0"},
+    "samples_buffer_size": 1,
+    "limit": 1,
 }))
-while (sample := client.get_sample()) is not None:
-    print(sample.id, sample.array.shape, sample.array.dtype)
+sample = client.get_sample()
+print(sample.id, sample.array.shape, sample.array.dtype)
 ```
 
-Use `"/"` for a root array. IDs identify the array path and index (for example
-`temperature/42` or `/42`); workers can finish out of order. Optional `rank`
-and `world_size` distribute indices round-robin. The converted dictionary API
+Use `"/"` for a root array. In whole-array mode the sample ID is the array path
+(for example `/0` or `/`). With distributed loading, only rank 0 receives that sample.
+
+Set `whole_array` to `false` in `source_config` to stream leading-axis slices.
+For a `(time, level, y, x)` array each sample has shape `(level, y, x)`.
+IDs include the index (for example `temperature/42` or `/42` for a root array).
+Optional `rank` and `world_size` distribute indices round-robin. The converted dictionary API
 exposes the same ndarray under `"array"`, independent of `image_format`.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
-metadata fails at startup; a slice that fails to decode is logged and skipped.
+metadata fails at startup. A sample that fails to decode is logged and skipped.
 
-Each load task returns one slice. When concurrent tasks need the same eligible
+In slice mode, when concurrent tasks need the same eligible
 compressed chunk, one task decodes it and the others reuse the decoded bytes.
 Each pass can retain 16 MiB of decoded chunks for regular, unsharded arrays
 when the rank stride permits reuse. Single-sample chunks, chunks larger than
