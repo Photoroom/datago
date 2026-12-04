@@ -387,10 +387,16 @@ for _ in range(10):
 
 ### Stream a Zarr array
 
-**Alpha support.** Choose one numeric array in a local directory or an S3 bucket. By default,
-the reader returns the entire array as one read-only NumPy ndarray with its original
-shape and dtype. For example, a four-channel OME-Zarr image at level `0` yields one
-`(4, height, width)` sample.
+**Alpha support.** Set `store` to a single Zarr store, a local directory or S3
+prefix with immediate `*.zarr` children (including `*.ome.zarr`), or a local
+or S3 `.txt` manifest. A manifest lists one store path or `s3://` URI per line.
+Relative paths in a local manifest resolve from its directory. For a directory or
+prefix, an array found directly in the store takes precedence over child stores.
+
+The defaults are `array: "0"` (OME-Zarr level 0) and `whole_array: true`.
+Each store yields one read-only NumPy ndarray with its original shape and dtype.
+For example, each four-channel image in `/data/images` yields one `(4, height, width)`
+sample. Set `array` to another path to select a different array, or `"/"` for a root array.
 
 ```python
 import json
@@ -398,12 +404,12 @@ from datago import DatagoClient
 
 client = DatagoClient(json.dumps({
     "source_type": "zarr",
-    "source_config": {"store": "/data/image.ome.zarr", "array": "0"},
-    "samples_buffer_size": 1,
-    "limit": 1,
+    "source_config": {"store": "/data/images"},
+    "samples_buffer_size": 2,
+    "limit": 100,
 }))
-sample = client.get_sample()
-print(sample.id, sample.array.shape, sample.array.dtype)
+while (sample := client.get_sample()) is not None:
+    print(sample.id, sample.array.shape, sample.array.dtype)
 ```
 
 For S3, set `store` to a URI such as `s3://my-bucket/data/weather.zarr` and keep
@@ -423,26 +429,33 @@ A chunk that downloads successfully but fails to decode follows the usual skip p
 The optional local disk cache retains complete S3 objects. Partial reads, including
 shard ranges, go directly to S3. See [Caching remote reads](#caching-remote-reads).
 
-Use `"/"` for a root array. In whole-array mode the sample ID is the array path
-(for example `/0` or `/`). With distributed loading, only rank 0 receives that sample.
+Set `whole_array: false` to stream leading-axis slices. For a
+`(time, level, y, x)` array, each slice has shape `(level, y, x)`.
 
-Set `whole_array` to `false` in `source_config` to stream leading-axis slices.
-For a `(time, level, y, x)` array each sample has shape `(level, y, x)`.
-IDs include the index (for example `temperature/42` or `/42` for a root array).
-Optional `rank` and `world_size` distribute indices round-robin. Set
-`random_sampling` to `true` to shuffle each rank's slices without replacement on
-each pass. The default is `false`. Whole-array mode still yields one sample on rank 0.
+- **Single store.** Whole-array IDs are array paths such as `/0` or `/`.
+  Only rank 0 receives the whole array. In slice mode, IDs include the index
+  (for example `temperature/42` or `/42`), and ranks split the indices round-robin.
+- **Multiple stores.** IDs include the child directory name or manifest entry,
+  for example `image.ome.zarr/0` or `image.ome.zarr/0/2`. Discovered stores
+  are sorted by name. Manifests keep their line order. Each `rank` gets every
+  `world_size`-th store and reads all its selected samples.
+
+Set `random_sampling: true` to shuffle each rank's stores (or slices for a single
+array). An optional integer `seed` repeats the enumeration order across passes.
+Concurrent loads can finish in a different order.
+
 The converted dictionary API
 exposes the same ndarray under `"array"`, independent of `image_format`.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
-metadata fails at startup. A sample that fails to decode is logged and skipped.
+metadata fails at startup for a single store. In a collection, unreadable arrays
+and samples that fail to decode are logged and skipped.
 
 In slice mode, when concurrent tasks need the same eligible
 compressed chunk, one task decodes it and the others reuse the decoded bytes.
-Each pass can retain 16 MiB of decoded chunks for regular, unsharded arrays
+Each active regular, unsharded array can retain up to 16 MiB of decoded chunks
 when the rank stride permits reuse and all decoded chunks covering one slice fit
 in that budget. Other layouts use direct subset reads. Returned ndarrays stay
 valid after cache eviction.

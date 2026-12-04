@@ -7,12 +7,14 @@ from datago import DatagoClient
 zarr = pytest.importorskip("zarr", minversion="3")
 
 
-def client(store, array, **options):
+def client(store, array=None, **options):
+    if array is not None:
+        options["array"] = array
     return DatagoClient(
         json.dumps(
             {
                 "source_type": "zarr",
-                "source_config": {"store": str(store), "array": array, **options},
+                "source_config": {"store": str(store), **options},
                 "limit": 100,
                 "samples_buffer_size": 2,
             }
@@ -66,7 +68,8 @@ def test_rank_one_root_and_partition(tmp_path):
     assert sorted(seen) == [1, 3, 5]
 
 
-def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch):
+@pytest.mark.parametrize("seed", [None, 73])
+def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch, seed):
     # One load at a time makes the observed order match the enumeration order.
     monkeypatch.setenv("DATAGO_MAX_TASKS", "1")
     zarr.create_array(store=str(tmp_path), shape=(49,), chunks=(4,), dtype="uint8")
@@ -76,6 +79,7 @@ def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch):
             "/",
             whole_array=False,
             random_sampling=True,
+            seed=seed,
             rank=rank,
             world_size=2,
         )
@@ -87,7 +91,10 @@ def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch):
                 indices.append(int(sample.id.removeprefix("/")))
             assert sorted(indices) == list(range(rank, 49, 2))
             passes.append(indices)
-        assert passes[0] != passes[1]
+        if seed is None:
+            assert passes[0] != passes[1]
+        else:
+            assert passes[0] == passes[1]
 
 
 @pytest.mark.parametrize("shape", [(0, 3), (2, 0)])
@@ -136,3 +143,37 @@ def test_whole_root_array_preserves_shape(tmp_path, shape):
     assert sample["id"] == "/"
     np.testing.assert_array_equal(sample["array"], a[...], strict=True)
     assert reader.get_sample(timeout=10) is None
+
+
+@pytest.mark.parametrize("manifest", [False, True])
+@pytest.mark.parametrize("whole", [True, False])
+def test_multi_store_default_level_and_read_only_channels(tmp_path, manifest, whole):
+    expected = {}
+    for i, name in enumerate(["cells.ome.zarr", "tissue.zarr"]):
+        image = np.arange(24, dtype="uint16").reshape(3, 2, 4) + i * 100
+        group = zarr.open_group(str(tmp_path / name), mode="w")
+        group.create_array("0", data=image, chunks=(1, 2, 2))
+        if whole:
+            expected[f"{name}/0"] = image
+        else:
+            expected.update(
+                {f"{name}/0/{c}": channel for c, channel in enumerate(image)}
+            )
+
+    # Unusable stores do not prevent later entries from yielding samples.
+    group = zarr.open_group(str(tmp_path / "complex.zarr"), mode="w")
+    group.create_array("0", shape=(2,), dtype="complex64")
+    (tmp_path / "empty.zarr").mkdir()
+    store = tmp_path
+    if manifest:
+        store = tmp_path / "stores.txt"
+        store.write_text("cells.ome.zarr\n empty.zarr \n\ncomplex.zarr\n tissue.zarr/ ")
+    reader = client(store, **({} if whole else {"whole_array": False}))
+    arrays = {}
+    while (sample := reader.get_sample(timeout=10)) is not None:
+        assert sample.id not in arrays
+        arrays[sample.id] = sample.array
+    assert arrays.keys() == expected.keys()
+    for key, value in arrays.items():
+        assert not value.flags.writeable
+        np.testing.assert_array_equal(value, expected[key], strict=True)
