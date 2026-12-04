@@ -1,5 +1,5 @@
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
-use crate::source::{check_partition, default_world_size, Source, SourceContext};
+use crate::source::{check_partition, default_world_size, LoadError, Source, SourceContext};
 use crate::structs::Sample;
 use crate::worker_files;
 use log::warn;
@@ -155,8 +155,10 @@ impl Source for FileSource {
             .map_err(|error| format!("file walk failed: {error}"))?
     }
 
-    async fn load(&self, item: Self::Item) -> Result<Sample, ()> {
-        worker_files::pull_sample(item, self.image_transform.clone(), self.encoding).await
+    async fn load(&self, item: Self::Item) -> Result<Sample, LoadError> {
+        worker_files::pull_sample(item, self.image_transform.clone(), self.encoding)
+            .await
+            .map_err(|()| LoadError::Skip)
     }
 }
 

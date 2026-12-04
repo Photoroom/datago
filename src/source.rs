@@ -26,6 +26,12 @@ use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(crate) enum LoadError {
+    Skip,
+    Fatal(String),
+}
+
 /// What the client configuration hands to every source.
 pub(crate) struct SourceContext {
     pub image_transform: Arc<Option<ARAwareTransform>>,
@@ -59,9 +65,8 @@ pub(crate) trait Source: Send + Sync + Sized + 'static {
         items: kanal::Sender<Self::Item>,
     ) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// Prepare one sample. `Err(())` skips this item without failing the pass
-    /// or counting toward the limit; log the reason before returning it.
-    fn load(&self, item: Self::Item) -> impl Future<Output = Result<Sample, ()>> + Send;
+    /// Skipped samples do not count toward the limit. A fatal error ends the pass.
+    fn load(&self, item: Self::Item) -> impl Future<Output = Result<Sample, LoadError>> + Send;
 
     /// How many `load` calls may be in flight at once.
     fn max_tasks(&self) -> usize {
@@ -224,7 +229,7 @@ mod tests {
             Ok(())
         }
 
-        async fn load(&self, item: usize) -> Result<Sample, ()> {
+        async fn load(&self, item: usize) -> Result<Sample, LoadError> {
             let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_in_flight.fetch_max(in_flight, Ordering::SeqCst);
             tokio::task::yield_now().await;
@@ -232,7 +237,7 @@ mod tests {
 
             assert_ne!(Some(item), self.config.panic_on, "injected loading panic");
             if item.is_multiple_of(3) {
-                return Err(());
+                return Err(LoadError::Skip);
             }
             Ok(Sample {
                 array: None,
