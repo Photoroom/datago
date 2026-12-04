@@ -1,6 +1,7 @@
 //! Scheduling policy shared by source workers. Source tasks prepare samples;
 //! only this coordinator publishes them and counts successful deliveries.
 
+use crate::source::LoadError;
 use crate::structs::Sample;
 use std::future::Future;
 use tokio::task::JoinSet;
@@ -61,7 +62,7 @@ pub(crate) async fn run_worker<M, F, Fut>(
 where
     M: Send + 'static,
     F: Fn(M) -> Fut,
-    Fut: Future<Output = Result<Sample, ()>> + Send + 'static,
+    Fut: Future<Output = Result<Sample, LoadError>> + Send + 'static,
 {
     let mut tasks = JoinSet::new();
     let mut input_finished = false;
@@ -99,7 +100,8 @@ where
                         }
                         delivered += 1;
                     }
-                    Some(Ok(Err(()))) => skipped += 1,
+                    Some(Ok(Err(LoadError::Skip))) => skipped += 1,
+                    Some(Ok(Err(LoadError::Fatal(message)))) => return Err(message),
                     Some(Err(error)) => return Err(format!("sample task failed: {error}")),
                     None => {}
                 }
@@ -128,7 +130,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_max_tasks, run_worker, WorkerEnd};
+    use super::{parse_max_tasks, run_worker, LoadError, WorkerEnd};
     use crate::structs::{ImagePayload, PythonImagePayload, Sample};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
@@ -165,7 +167,7 @@ mod tests {
             &CancellationToken::new(),
             |id| async move {
                 if id % 3 == 0 {
-                    Err(())
+                    Err(LoadError::Skip)
                 } else {
                     Ok(sample(id))
                 }
@@ -227,7 +229,7 @@ mod tests {
             4,
             10,
             &cancel,
-            |_: usize| std::future::pending::<Result<Sample, ()>>(),
+            |_: usize| std::future::pending::<Result<Sample, LoadError>>(),
         ));
         // Poll through the buffered item and end of input, leaving one load pending.
         assert!(futures::poll!(worker.as_mut()).is_pending());
@@ -321,7 +323,7 @@ mod tests {
             &cancel,
             |id: usize| {
                 processed.lock().unwrap().push(id);
-                std::future::pending::<Result<Sample, ()>>()
+                std::future::pending::<Result<Sample, LoadError>>()
             },
         ));
 

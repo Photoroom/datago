@@ -1,5 +1,5 @@
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
-use crate::source::{check_partition, default_world_size, Source, SourceContext};
+use crate::source::{check_partition, default_world_size, LoadError, Source, SourceContext};
 use crate::structs::{new_shared_client, BinaryFile, Sample, SharedClient, TarballSample};
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
 use crate::worker_wds;
@@ -454,7 +454,7 @@ impl Source for WebDatasetSource {
         self.config.concurrent_downloads.max(4)
     }
 
-    async fn load(&self, item: Self::Item) -> Result<Sample, ()> {
+    async fn load(&self, item: Self::Item) -> Result<Sample, LoadError> {
         worker_wds::process_sample(
             item,
             self.image_transform.clone(),
@@ -462,6 +462,7 @@ impl Source for WebDatasetSource {
             self.config.reference_image_type.clone(),
         )
         .await
+        .map_err(|()| LoadError::Skip)
     }
 
     fn max_tasks(&self) -> usize {

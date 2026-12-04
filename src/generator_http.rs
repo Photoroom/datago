@@ -1,5 +1,5 @@
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
-use crate::source::{check_partition, default_world_size, Source, SourceContext};
+use crate::source::{check_partition, default_world_size, LoadError, Source, SourceContext};
 use crate::worker_http;
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
 use log::{debug, warn};
@@ -427,7 +427,7 @@ impl Source for DbSource {
         pull_and_dispatch_pages(&self.http, items, self.config.clone()).await
     }
 
-    async fn load(&self, item: Self::Item) -> Result<Sample, ()> {
+    async fn load(&self, item: Self::Item) -> Result<Sample, LoadError> {
         worker_http::pull_sample(
             self.http.clone(),
             item,
@@ -436,6 +436,7 @@ impl Source for DbSource {
             self.encoding,
         )
         .await
+        .map_err(|()| LoadError::Skip)
     }
 
     fn max_tasks(&self) -> usize {

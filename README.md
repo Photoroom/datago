@@ -367,8 +367,18 @@ print(sample.id, sample.array.shape, sample.array.dtype)
 ```
 
 For S3, set `store` to a URI such as `s3://my-bucket/data/weather.zarr` and keep
-`array` relative to that prefix. The reader uses AWS credentials from the environment
-or an IAM role. Set `AWS_REGION` to the bucket's region.
+`array` relative to that prefix. Set `AWS_REGION` to the bucket's region. Use
+an IAM role or export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Temporary
+credentials also require `AWS_SESSION_TOKEN`. To use a named AWS profile, export
+its credentials into the process environment. The reader does not load `AWS_PROFILE`
+or shared AWS config files. For an S3-compatible service, set `AWS_ENDPOINT_URL`.
+The service-specific `AWS_ENDPOINT_URL_S3` variable is ignored.
+
+A missing chunk (HTTP 404) uses the Zarr fill value. On Amazon S3, grant
+`s3:GetObject` and `s3:ListBucket` so that a missing key is distinguishable from
+an access denial. After the array opens, an S3 read failure such as HTTP 403 or
+a persistent server error ends the pass and raises `RuntimeError` in Python.
+A chunk that downloads successfully but fails to decode follows the usual skip policy.
 
 Use `"/"` for a root array. In whole-array mode the sample ID is the array path
 (for example `/0` or `/`). With distributed loading, only rank 0 receives that sample.
