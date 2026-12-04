@@ -188,16 +188,14 @@ async fn pull_tarballs(
         )
         .await?
     };
-    // A tar reader can finish before the HTTP body (trailing tar padding).
+    // Once all samples are queued, the remaining HTTP body only determines cache admission.
     if complete {
-        while stage.is_some()
-            && shard_chunk(&mut response, &mut stage)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {}
-        if let Some(file) = stage {
-            file.publish(url.to_owned());
+        while stage.is_some() {
+            match shard_chunk(&mut response, &mut stage).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => stage.take().unwrap().publish(url.to_owned()),
+                Err(_) => break,
+            }
         }
     }
     Ok(())

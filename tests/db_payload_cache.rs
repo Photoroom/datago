@@ -17,11 +17,12 @@ async fn each_pass_refreshes_metadata_and_only_valid_payloads_are_cached() {
     Mock::given(method("GET"))
         .and(path("/images/"))
         .respond_with(move |_: &wiremock::Request| {
-            let id = page.fetch_add(1, Ordering::Relaxed).to_string();
+            let pass = page.fetch_add(1, Ordering::Relaxed);
+            let signature = if pass < 2 { "original" } else { "rotated" };
             ResponseTemplate::new(200).set_body_json(json!({
                 "results": [{
-                    "id": id, "source": "test", "attributes": {},
-                    "image_direct_url": format!("{origin}/image"),
+                    "id": pass.to_string(), "source": "test", "attributes": {},
+                    "image_direct_url": format!("{origin}/image?signature={signature}"),
                     "latents": [{
                         "file_direct_url": format!("{origin}/latent"),
                         "latent_type": "binary", "is_mask": false
@@ -30,7 +31,7 @@ async fn each_pass_refreshes_metadata_and_only_valid_payloads_are_cached() {
                 "next": null
             }))
         })
-        .expect(3)
+        .expect(4)
         .mount(&server)
         .await;
 
@@ -49,7 +50,7 @@ async fn each_pass_refreshes_metadata_and_only_valid_payloads_are_cached() {
             };
             ResponseTemplate::new(200).set_body_bytes(bytes)
         })
-        .expect(3)
+        .expect(4)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -66,7 +67,7 @@ async fn each_pass_refreshes_metadata_and_only_valid_payloads_are_cached() {
     }).to_string();
     let first = DatagoClient::new(config.clone());
     let fresh = DatagoClient::new(config);
-    for (pass, client) in [&first, &first, &fresh].into_iter().enumerate() {
+    for (pass, client) in [&first, &first, &first, &fresh].into_iter().enumerate() {
         client.start();
         let sample = client
             .try_get_sample_timeout(Duration::from_secs(5))

@@ -150,12 +150,21 @@ and `"cache_max_bytes": 1073741824` give one client a 1 GiB disk budget.
 | WebDataset | Complete tar shards, keyed by their complete URL | Shard listings on every pass and incomplete downloads on retry |
 | Zarr on S3 | Whole metadata and chunk objects | Partial reads, including shard ranges |
 
-Every new client starts with an empty cache of anonymous temporary files. Keep the remote objects immutable
-while reusing a client. The cache evicts the least recently used objects to make
-room. Each worker on each rank has its own budget. WebDataset streams samples on the first pass
-and publishes a cached shard after the archive and HTTP body finish. Downloads
-that exceed the budget still stream. Each entry uses one file descriptor. The OS releases the file when its
-last handle closes, including on abrupt worker exit.
+Every new client starts cold. Keep the remote objects immutable while reusing a
+client. For DB payloads and S3 objects, a background writer evicts the least
+recently used entries. A busy writer skips new entries. Missing Zarr chunks are
+looked up again. DB payload URLs must stay stable across passes for hits. The
+query string is part of the key, so a newly signed URL triggers a fresh download.
+
+WebDataset streams samples immediately. A shard enters the cache only after the
+archive and HTTP body both finish. Downloads use the remaining space and leave
+completed shards in place. A shard that does not fit still streams normally.
+Each rank downloads the full shard and filters samples while reading it. With
+eight ranks and one client per rank, the same shard can occupy eight local copies.
+
+Budget scratch space per client across workers and ranks. Each cached object uses
+one file descriptor. The OS releases anonymous files when the last handle closes,
+including on abrupt worker exit.
 
 Start the client inside the worker when using multiprocessing. A client already used
 in the parent raises an error if read or restarted after `fork`. Use `spawn` to give

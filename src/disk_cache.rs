@@ -133,10 +133,10 @@ impl DiskCache {
     }
 
     pub(crate) fn stage(&self, length: Option<u64>) -> Option<CacheFile> {
-        if length.is_some_and(|len| len > self.max_bytes as u64) {
-            return None;
-        }
-        CacheFile::new(&self.dir, self.index.clone(), self.max_bytes).ok()
+        let length = usize::try_from(length.unwrap_or(0)).ok()?;
+        CacheFile::new(&self.dir, self.index.clone(), self.max_bytes, length, false)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn insert(&self, key: &str, bytes: Bytes) {
@@ -189,31 +189,54 @@ pub(crate) struct CacheFile {
     index: Arc<Mutex<Index>>,
     max_bytes: usize,
     size: usize,
+    reserved: usize,
 }
 
 impl CacheFile {
-    fn new(dir: &Path, index: Arc<Mutex<Index>>, max_bytes: usize) -> io::Result<Self> {
-        Ok(Self {
-            file: Some(tempfile_in(dir)?),
+    fn new(
+        dir: &Path,
+        index: Arc<Mutex<Index>>,
+        max_bytes: usize,
+        length: usize,
+        evict: bool,
+    ) -> io::Result<Option<Self>> {
+        let mut cache = index.lock().unwrap();
+        let space = max_bytes - cache.reserved;
+        if length > space || (!evict && length.max(1) > space - cache.bytes) {
+            return Ok(None);
+        }
+        while cache.bytes > space - length {
+            let (_, (_, size)) = cache.files.pop_lru().unwrap();
+            cache.bytes -= size;
+        }
+        cache.reserved += length;
+        drop(cache);
+        let mut stage = Self {
+            file: None,
             index,
             max_bytes,
             size: 0,
-        })
+            reserved: length,
+        };
+        stage.file = Some(tempfile_in(dir)?);
+        Ok(Some(stage))
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<bool> {
-        let mut index = self.index.lock().unwrap();
-        if bytes.len() > self.max_bytes - index.reserved {
+        let Some(size) = self.size.checked_add(bytes.len()) else {
             return Ok(false);
+        };
+        if size > self.reserved {
+            let extra = size - self.reserved;
+            let mut index = self.index.lock().unwrap();
+            if extra > self.max_bytes - index.bytes - index.reserved {
+                return Ok(false);
+            }
+            index.reserved += extra;
+            self.reserved = size;
         }
-        while index.bytes > self.max_bytes - index.reserved - bytes.len() {
-            let (_, (_, size)) = index.files.pop_lru().unwrap();
-            index.bytes -= size;
-        }
-        index.reserved += bytes.len();
-        self.size += bytes.len();
-        drop(index);
         self.file.as_mut().unwrap().write_all(bytes)?;
+        self.size = size;
         Ok(true)
     }
 
@@ -227,14 +250,14 @@ impl CacheFile {
             index.bytes -= old_size;
         }
         index.bytes += self.size;
-        index.reserved -= self.size;
-        self.size = 0;
+        index.reserved -= self.reserved;
+        self.reserved = 0;
     }
 }
 
 impl Drop for CacheFile {
     fn drop(&mut self) {
-        self.index.lock().unwrap().reserved -= self.size;
+        self.index.lock().unwrap().reserved -= self.reserved;
     }
 }
 
@@ -245,12 +268,14 @@ fn write_objects(
     writes: mpsc::Receiver<(String, Bytes)>,
 ) {
     for (key, bytes) in writes {
-        let result = CacheFile::new(&dir, index.clone(), max_bytes).and_then(|mut file| {
-            if file.append(&bytes)? {
-                file.publish(key.clone());
-            }
-            Ok(())
-        });
+        let result =
+            CacheFile::new(&dir, index.clone(), max_bytes, bytes.len(), true).and_then(|stage| {
+                if let Some(mut file) = stage {
+                    file.append(&bytes)?;
+                    file.publish(key.clone());
+                }
+                Ok(())
+            });
         if let Err(error) = result {
             log::warn!("could not write disk cache entry: {error}");
         }
@@ -279,6 +304,27 @@ mod tests {
         second.publish("shard".into());
         assert_eq!(cache.get("shard").unwrap(), &b"12345"[..]);
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn known_and_chunked_shards_only_use_remaining_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new("fixture", dir.path(), 5).unwrap();
+        let mut first = cache.stage(Some(3)).unwrap();
+        assert!(cache.stage(Some(3)).is_none());
+        assert!(first.append(b"abc").unwrap());
+        first.publish("first".into());
+
+        let mut chunked = cache.stage(None).unwrap();
+        assert!(chunked.append(b"x").unwrap());
+        assert!(!chunked.append(b"yz").unwrap());
+        drop(chunked);
+        let mut last = cache.stage(Some(2)).unwrap();
+        assert!(last.append(b"yz").unwrap());
+        last.publish("last".into());
+        assert!(cache.stage(None).is_none());
+        assert_eq!(cache.get("first").unwrap(), &b"abc"[..]);
+        assert_eq!(cache.get("last").unwrap(), &b"yz"[..]);
     }
 
     #[test]
