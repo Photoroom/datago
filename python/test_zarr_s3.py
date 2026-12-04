@@ -2,6 +2,10 @@
 
 import json
 import multiprocessing
+import os
+import signal
+import subprocess
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -80,7 +84,7 @@ def s3_store(tmp_path, monkeypatch, request):
         port_rx.close()
 
 
-def slice_reader():
+def slice_reader(**source_options):
     return DatagoClient(
         json.dumps(
             {
@@ -89,6 +93,7 @@ def slice_reader():
                     "store": "s3://bucket/images",
                     "array": "field",
                     "whole_array": False,
+                    **source_options,
                 },
                 "limit": 100,
                 "samples_buffer_size": 1,
@@ -142,3 +147,84 @@ def test_corrupt_s3_chunk_skips_only_its_slices(tmp_path, s3_store):
         assert sample.id == f"field/{i}"
         np.testing.assert_array_equal(sample.array, arr[i], strict=True)
     assert reader.get_sample(timeout=10) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("s3_store", [None], indirect=True)
+def test_fork_after_cached_pass(tmp_path, s3_store):
+    arr = zarr.create_array(
+        store=str(tmp_path / "images"),
+        name="field",
+        shape=(2, 2),
+        chunks=(1, 2),
+        dtype="uint16",
+    )
+    arr[:] = [[1, 2], [3, 4]]
+    cache_dir = tmp_path / "cache"
+    reader = slice_reader(cache_dir=str(cache_dir), cache_max_bytes=8192)
+    assert reader.get_sample(timeout=10) is not None
+
+    pid = os.fork()
+    if pid == 0:
+        # Bound a regression even if an inherited native mutex never wakes up.
+        signal.alarm(10)
+        status = 1
+        try:
+            for operation in (reader.get_sample, reader.start):
+                with pytest.raises(RuntimeError, match="before fork"):
+                    operation()
+            reader.stop()
+            del reader
+            status = 0
+        finally:
+            os._exit(status)
+
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    assert reader.get_sample(timeout=10) is not None
+    assert reader.get_sample(timeout=10) is None
+    assert list(cache_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("s3_store", [None], indirect=True)
+def test_worker_can_start_idle_client_and_exit_without_cleanup(tmp_path, s3_store):
+    arr = zarr.create_array(
+        store=str(tmp_path / "images"),
+        name="field",
+        shape=(2,),
+        dtype="uint16",
+    )
+    arr[:] = [1, 2]
+    cache_dir = tmp_path / "cache"
+    config = {
+        "source_type": "zarr",
+        "source_config": {
+            "store": "s3://bucket/images",
+            "array": "field",
+            "cache_dir": str(cache_dir),
+            "cache_max_bytes": 8192,
+        },
+        "samples_buffer_size": 1,
+        "limit": 1,
+    }
+    # Start from an interpreter that has not initialized any native worker pools.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, sys
+from datago import DatagoClient
+client = DatagoClient(sys.argv[1])
+pid = os.fork()
+if pid == 0:
+    assert client.get_sample(timeout=10).array.tolist() == [1, 2]
+    os._exit(0)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+""",
+            json.dumps(config),
+        ],
+        check=True,
+        timeout=20,
+    )
+    assert list(cache_dir.iterdir()) == []

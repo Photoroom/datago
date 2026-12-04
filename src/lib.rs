@@ -16,6 +16,7 @@
 
 pub mod client;
 mod config;
+mod disk_cache;
 mod error;
 pub mod generator_files;
 pub mod generator_http;

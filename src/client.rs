@@ -11,7 +11,7 @@ use crate::structs::sample_to_python_types;
 use crate::structs::DatagoEngine;
 use log::{error, warn};
 use pyo3::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -68,9 +68,27 @@ pub struct DatagoClient {
     pub jpeg_quality: u8,
     pub image_format: ImageFormat,
 
-    state: Mutex<ClientState>,
+    owner_pid: AtomicU32,
+    runtime: Option<ClientRuntime>,
 
     config_error: Option<String>,
+}
+
+struct ClientRuntime {
+    zarr_cache: crate::disk_cache::JobCache,
+    state: Mutex<ClientState>,
+}
+
+impl Default for ClientRuntime {
+    fn default() -> Self {
+        Self {
+            zarr_cache: Default::default(),
+            state: Mutex::new(ClientState {
+                lifecycle: ClientLifecycle::Idle,
+                generation: 0,
+            }),
+        }
+    }
 }
 
 /// Number of cleanup threads waiting for or joining native workers, including
@@ -116,10 +134,8 @@ impl DatagoClient {
                     encode_format,
                     jpeg_quality,
                     image_format: config.image_format,
-                    state: Mutex::new(ClientState {
-                        lifecycle: ClientLifecycle::Idle,
-                        generation: 0,
-                    }),
+                    owner_pid: AtomicU32::new(0),
+                    runtime: Some(ClientRuntime::default()),
                     config_error: None,
                 }
             }
@@ -135,10 +151,8 @@ impl DatagoClient {
                 encode_format: crate::image_processing::EncodeFormat::default(),
                 jpeg_quality: 92,
                 image_format: ImageFormat::default(),
-                state: Mutex::new(ClientState {
-                    lifecycle: ClientLifecycle::Idle,
-                    generation: 0,
-                }),
+                owner_pid: AtomicU32::new(0),
+                runtime: Some(ClientRuntime::default()),
                 config_error: Some(error),
             },
         }
@@ -180,8 +194,26 @@ impl DatagoClient {
 }
 
 impl DatagoClient {
+    // A fork copies native locks and channels but leaves their worker threads in the parent.
+    fn check_process(&self) -> Result<(), DatagoError> {
+        let pid = std::process::id();
+        match self.owner_pid.load(Ordering::Relaxed) {
+            0 => {
+                self.owner_pid.store(pid, Ordering::Relaxed);
+                Ok(())
+            }
+            owner if owner == pid => Ok(()),
+            _ => Err(DatagoError::Worker(
+                "DatagoClient was used before fork; start a separate client in each worker".into(),
+            )),
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, ClientState> {
-        self.state
+        self.runtime
+            .as_ref()
+            .unwrap()
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -194,6 +226,7 @@ impl DatagoClient {
     }
 
     fn start_result(&self) -> Result<(), DatagoError> {
+        self.check_process()?;
         self.start_locked(&mut self.state())
     }
 
@@ -205,7 +238,14 @@ impl DatagoClient {
             return Err(DatagoError::Configuration(error.clone()));
         }
         let engine = match self.source_type {
-            SourceType::Zarr => self.launch::<crate::generator_zarr::ZarrSource>(),
+            SourceType::Zarr => {
+                source::launch_with_context::<crate::generator_zarr::ZarrSource, _>(
+                    &self.source_config,
+                    &self.runtime.as_ref().unwrap().zarr_cache,
+                    self.samples_buffer,
+                    self.limit,
+                )
+            }
             SourceType::File => self.launch::<FileSource>(),
             SourceType::Db => self.launch::<DbSource>(),
             SourceType::WebDataset => self.launch::<WebDatasetSource>(),
@@ -238,6 +278,7 @@ impl DatagoClient {
 
     /// Snapshot one engine generation; stale readers cannot stop a newer pass.
     fn sample_receiver(&self) -> Result<Option<SampleReader>, DatagoError> {
+        self.check_process()?;
         let mut state = self.state();
         if matches!(state.lifecycle, ClientLifecycle::Stopped) {
             return Ok(None);
@@ -267,6 +308,7 @@ impl DatagoClient {
     /// still matches) and close both pipeline queues so producers observe the
     /// cancellation.
     fn take_engine_if(&self, generation: Option<u64>) -> Option<DatagoEngine> {
+        self.check_process().ok()?;
         let mut state = self.state();
         if let Some(generation) = generation {
             if state.generation != generation {
@@ -538,6 +580,11 @@ fn engine_finished(engine: &DatagoEngine) -> bool {
 // Ensure cleanup happens even if stop() wasn't called
 impl Drop for DatagoClient {
     fn drop(&mut self) {
+        if self.check_process().is_err() {
+            // Destructors may acquire locks held by threads that vanished at fork.
+            std::mem::forget(self.runtime.take());
+            return;
+        }
         // PyO3 may destroy the object while holding the GIL. Cancel immediately
         // and let an owned reaper join workers without blocking object teardown.
         if let Some(engine) = self.take_engine() {

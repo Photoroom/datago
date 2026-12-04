@@ -42,7 +42,7 @@ pub(crate) struct SourceContext {
 /// Where samples come from. One value is shared by the feeder thread and all
 /// the loading tasks, so it is the natural home for state they have in common
 /// (a connection pool, the parsed configuration).
-pub(crate) trait Source: Send + Sync + Sized + 'static {
+pub(crate) trait Source<C = SourceContext>: Send + Sync + Sized + 'static {
     /// Names the source in logs and configuration errors.
     const NAME: &'static str;
 
@@ -54,7 +54,7 @@ pub(crate) trait Source: Send + Sync + Sized + 'static {
 
     /// Check the configuration and build the source. An error rejects the
     /// configuration before any queue or thread exists.
-    fn new(config: Self::Config, context: &SourceContext) -> Result<Self, String>;
+    fn new(config: Self::Config, context: &C) -> Result<Self, String>;
 
     /// Send every candidate item, then return. A failed send means the worker
     /// has retired: return `Ok`. An error fails the pass while it is still
@@ -111,6 +111,15 @@ pub(crate) fn launch<S: Source>(
     samples_buffer: usize,
     limit: usize,
 ) -> Result<DatagoEngine, DatagoError> {
+    launch_with_context::<S, _>(source_config, context, samples_buffer, limit)
+}
+
+pub(crate) fn launch_with_context<S: Source<C>, C>(
+    source_config: &serde_json::Value,
+    context: &C,
+    samples_buffer: usize,
+    limit: usize,
+) -> Result<DatagoEngine, DatagoError> {
     let rejected =
         |error: String| DatagoError::Configuration(format!("{} source: {error}", S::NAME));
     let config = serde_json::from_value(source_config.clone())
@@ -122,7 +131,11 @@ pub(crate) fn launch<S: Source>(
 
 /// Wire the pipeline: a feeder thread enumerating items and a worker thread
 /// loading them into the returned engine's sample queue.
-fn start_engine<S: Source>(source: Arc<S>, samples_buffer: usize, limit: usize) -> DatagoEngine {
+fn start_engine<S: Source<C>, C>(
+    source: Arc<S>,
+    samples_buffer: usize,
+    limit: usize,
+) -> DatagoEngine {
     // Both queues are bounded: every stage pauses once the reader stops pulling.
     let (items_tx, items_rx) = kanal::bounded(source.queue_capacity(samples_buffer));
     let (samples_tx, samples_rx) = kanal::bounded(samples_buffer);

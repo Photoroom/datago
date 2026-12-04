@@ -62,7 +62,35 @@ async fn reads_zarr_slices_from_an_s3_prefix() {
     assert!(next().is_none());
 
     config["source_config"]["whole_array"] = json!(false);
-    let client = DatagoClient::new(config.to_string());
+    assert_slices(&DatagoClient::new(config.to_string()));
+
+    let root = tempfile::tempdir().unwrap();
+    let sentinel = root.path().join("another-job");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    config["source_config"]["cache_dir"] = json!(root.path());
+    config["source_config"]["cache_max_bytes"] = json!(1024);
+    let reader = DatagoClient::new(config.to_string());
+    assert_slices(&reader);
+    s3.reset().await;
+
+    // A new client must consult S3 even while another client has the same array cached.
+    let fresh = DatagoClient::new(config.to_string());
+    assert!(fresh
+        .try_get_sample_timeout(Duration::from_secs(5))
+        .is_err());
+    drop(fresh);
+    s3.reset().await;
+    reader.start();
+    assert_slices(&reader);
+    let requests = s3.received_requests().await.unwrap();
+    assert!(requests.iter().any(|r| r.url.path().ends_with("/1.0")));
+    assert!(requests
+        .iter()
+        .all(|r| !r.url.path().ends_with("/0.0") && !r.url.path().ends_with("/.zarray")));
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+}
+
+fn assert_slices(client: &DatagoClient) {
     let mut slices = Vec::new();
     while let Some(sample) = client
         .try_get_sample_timeout(Duration::from_secs(5))
