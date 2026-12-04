@@ -387,14 +387,17 @@ To cache S3 reads on local disk, set `cache_dir` and `cache_max_bytes` in `sourc
  "cache_dir": "/scratch/datago", "cache_max_bytes": 1073741824}
 ```
 
-Each `DatagoClient` starts with an empty cache in its own temporary subdirectory.
+Each `DatagoClient` starts with an empty cache of anonymous temporary files.
 Later passes with that client can reuse complete objects (metadata and encoded chunks).
 Keep the source immutable for the lifetime of the client. Partial reads, including
 shard ranges, go directly to S3. A background writer evicts the least recently used
 objects to stay within the per-client byte budget. Objects larger than the budget
-or beyond the pending-write byte limit are served directly. Each rank has its own budget.
-Normal teardown removes the subdirectory. A killed job can leave files behind.
-New clients always ignore them.
+or beyond the writer's capacity are served directly. Missing chunks are looked up again.
+Each worker on each rank has its own budget. The OS releases cache files when their
+last handle closes, including on abrupt worker exit. Each cached object uses one file
+descriptor. Start the client inside the worker when using multiprocessing. A client
+already used in the parent raises an error if read or restarted after `fork`.
+Use `spawn` to give workers fresh native thread pools if the parent has run a pipeline.
 
 Use `"/"` for a root array. In whole-array mode the sample ID is the array path
 (for example `/0` or `/`). With distributed loading, only rank 0 receives that sample.

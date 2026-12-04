@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use tempfile::{NamedTempFile, TempDir, TempPath};
+use tempfile::tempfile_in;
 
 /// Keep a cache across passes of one client. A different store or budget starts cold.
 #[derive(Default)]
@@ -42,18 +42,14 @@ pub(crate) struct DiskCache {
 struct Index {
     pending: HashMap<String, Bytes>,
     pending_bytes: usize,
-    files: LruCache<String, (TempPath, usize)>,
+    files: LruCache<String, (Arc<fs::File>, usize)>,
     bytes: usize,
 }
 
 impl DiskCache {
     fn new(store: &str, dir: &Path, max_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("datago-");
-        #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let private_dir = builder.tempdir_in(dir)?;
+        let writer_dir = dir.to_owned();
         let index = Arc::new(Mutex::new(Index {
             pending: HashMap::new(),
             pending_bytes: 0,
@@ -65,7 +61,7 @@ impl DiskCache {
         let writer_index = index.clone();
         std::thread::Builder::new()
             .name("datago-cache".into())
-            .spawn(move || write_objects(private_dir, max_bytes, writer_index, reads))?;
+            .spawn(move || write_objects(writer_dir, max_bytes, writer_index, reads))?;
         Ok(Self {
             store: store.into(),
             dir: dir.into(),
@@ -80,13 +76,12 @@ impl DiskCache {
         if let Some(bytes) = index.pending.get(key) {
             return Some(bytes.clone());
         }
-        let (path, size) = index.files.get(key)?;
+        let (file, size) = index.files.get(key)?;
         let size = *size;
-        // Open under the lock so eviction cannot remove the file before this read.
-        let file = fs::File::open(path);
+        let mut file = CachedReader::new(file.clone());
         drop(index);
         let mut bytes = Vec::with_capacity(size);
-        (file.ok()?.read_to_end(&mut bytes).ok()? == size).then(|| bytes.into())
+        (file.read_to_end(&mut bytes).ok()? == size).then(|| bytes.into())
     }
 
     pub(crate) fn insert(&self, key: &str, bytes: Bytes) {
@@ -101,8 +96,8 @@ impl DiskCache {
         index.pending_bytes += size;
         index.pending.insert(key.into(), bytes.clone());
         drop(index);
-        // Apply backpressure to this loader if the writer and its queue are both busy.
-        if self.writes.send((key.into(), bytes)).is_err() {
+        // A busy disk should cost a future cache hit, not stall this pass.
+        if self.writes.try_send((key.into(), bytes)).is_err() {
             let mut index = self.index.lock().unwrap();
             index.pending.remove(key);
             index.pending_bytes -= size;
@@ -110,8 +105,31 @@ impl DiskCache {
     }
 }
 
+/// Each hit reads the anonymous file from its own offset, even during concurrent passes.
+pub(crate) struct CachedReader {
+    file: Arc<fs::File>,
+    offset: u64,
+}
+
+impl CachedReader {
+    fn new(file: Arc<fs::File>) -> Self {
+        Self { file, offset: 0 }
+    }
+}
+
+impl Read for CachedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
 fn write_objects(
-    dir: TempDir,
+    dir: PathBuf,
     max_bytes: usize,
     index: Arc<Mutex<Index>>,
     writes: mpsc::Receiver<(String, Bytes)>,
@@ -128,16 +146,16 @@ fn write_objects(
                 index.bytes -= evicted;
             }
         }
-        let result = NamedTempFile::new_in(dir.path()).and_then(|mut file| {
+        let result = tempfile_in(&dir).and_then(|mut file| {
             file.write_all(&bytes)?;
-            Ok(file.into_temp_path())
+            Ok(Arc::new(file))
         });
         let mut index = index.lock().unwrap();
         index.pending.remove(&key);
         index.pending_bytes -= size;
         match result {
-            Ok(path) => {
-                index.files.put(key, (path, size));
+            Ok(file) => {
+                index.files.put(key, (file, size));
                 index.bytes += size;
             }
             Err(error) => log::warn!("could not cache {key}: {error}"),
@@ -175,8 +193,8 @@ mod tests {
 
         {
             let index = cache.index.lock().unwrap();
-            let (path, _) = index.files.peek("a").unwrap();
-            fs::write(path, b"x").unwrap();
+            let (file, _) = index.files.peek("a").unwrap();
+            file.set_len(1).unwrap();
         }
         assert!(cache.get("a").is_none());
         insert("a", b"aa");

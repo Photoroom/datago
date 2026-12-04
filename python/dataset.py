@@ -7,7 +7,6 @@ from datago import DatagoClient, initialize_logging
 class DatagoIterDataset:
     def __init__(self, datago_config: dict[str, Any], return_python_types: bool = True):
         self.client = DatagoClient(json.dumps(datago_config))
-        self.client.start()
         self.return_python_types = return_python_types
         self.len = datago_config.get("limit", 1e9)
         print(self.len)
