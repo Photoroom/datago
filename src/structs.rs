@@ -59,9 +59,37 @@ pub fn to_python_image_payload_map(
         .collect()
 }
 
+/// A C-contiguous array of native-endian, fixed-width numbers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArrayPayload {
+    pub data: std::sync::Arc<Vec<u8>>,
+    pub shape: Vec<u64>,
+    pub dtype: String,
+}
+
+impl ArrayPayload {
+    pub(crate) fn to_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let owner = Bound::new(
+            py,
+            crate::python_buffer::SharedImageBuffer {
+                data: self.data.clone(),
+            },
+        )?;
+        let array = py
+            .import("numpy")?
+            .call_method1("frombuffer", (owner, &self.dtype))?;
+        Ok(array
+            .call_method1("reshape", (self.shape.as_slice(),))?
+            .unbind())
+    }
+}
+
 #[pyclass]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<ArrayPayload>,
+
     #[pyo3(get, set)]
     pub id: String,
 
@@ -95,6 +123,11 @@ pub struct Sample {
 
 #[pymethods]
 impl Sample {
+    #[getter]
+    fn array(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.array.as_ref().map(|a| a.to_numpy(py)).transpose()
+    }
+
     #[getter]
     pub fn attributes(&self) -> String {
         serde_json::to_string(&self.attributes).unwrap_or("".to_string())
@@ -268,6 +301,7 @@ mod tests {
         );
 
         let sample = Sample {
+            array: None,
             id: "test_id".to_string(),
             source: "test_source".to_string(),
             attributes,
@@ -299,6 +333,7 @@ mod tests {
     #[test]
     fn test_sample_empty_attributes() {
         let sample = Sample {
+            array: None,
             id: "test_id".to_string(),
             source: "test_source".to_string(),
             attributes: HashMap::new(),

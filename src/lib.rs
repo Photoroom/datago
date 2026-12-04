@@ -20,6 +20,7 @@ mod error;
 pub mod generator_files;
 pub mod generator_http;
 pub mod generator_wds;
+mod generator_zarr;
 mod http_client;
 mod image_payload;
 mod pipeline;

@@ -205,6 +205,7 @@ impl DatagoClient {
             return Err(DatagoError::Configuration(error.clone()));
         }
         let engine = match self.source_type {
+            SourceType::Zarr => self.launch::<crate::generator_zarr::ZarrSource>(),
             SourceType::File => self.launch::<FileSource>(),
             SourceType::Db => self.launch::<DbSource>(),
             SourceType::WebDataset => self.launch::<WebDatasetSource>(),

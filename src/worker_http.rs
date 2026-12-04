@@ -232,6 +232,7 @@ pub(crate) async fn pull_sample(
 
     // Add the images and latents to the sample
     let pulled_sample = Sample {
+        array: None,
         id: sample.id,
         source: sample.source,
         attributes: sample.attributes,

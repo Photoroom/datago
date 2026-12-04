@@ -135,6 +135,7 @@ mod tests {
 
     fn sample(id: usize) -> Sample {
         Sample {
+            array: None,
             id: id.to_string(),
             source: "test".into(),
             image: PythonImagePayload::new(ImagePayload::default()),

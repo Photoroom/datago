@@ -13,10 +13,11 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. File, HTTP, and WebDataset sources support bounded buffering, cancellation,
+storage. The Zarr source **(alpha)** returns a whole local array or each leading-axis slice as a
+read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
-![Datago organization](assets/447175851-2277afcb-8abf-4d17-b2db-dae27c6056d0.png)
+![The selected source feeds a bounded queue. Multiple Rust workers load samples concurrently into a shared buffer. Python releases the GIL while waiting for the next sample.](assets/datago-pipeline.png)
 
 <details> <summary><strong>Use it</strong></summary>
 
@@ -343,6 +344,91 @@ for _ in range(10):
 ```
 
 </details>
+
+### Stream a local Zarr array
+
+**Alpha support.** Choose one numeric array in a local directory store. By default,
+the reader returns the entire array as one read-only NumPy ndarray with its original
+shape and dtype. For example, a four-channel OME-Zarr image at level `0` yields one
+`(4, height, width)` sample.
+
+```python
+import json
+from datago import DatagoClient
+
+client = DatagoClient(json.dumps({
+    "source_type": "zarr",
+    "source_config": {"store": "/data/image.ome.zarr", "array": "0"},
+    "samples_buffer_size": 1,
+    "limit": 1,
+}))
+sample = client.get_sample()
+print(sample.id, sample.array.shape, sample.array.dtype)
+```
+
+Use `"/"` for a root array. In whole-array mode the sample ID is the array path
+(for example `/0` or `/`). With distributed loading, only rank 0 receives that sample.
+
+Set `whole_array` to `false` in `source_config` to stream leading-axis slices.
+For a `(time, level, y, x)` array each sample has shape `(level, y, x)`.
+IDs include the index (for example `temperature/42` or `/42` for a root array).
+Optional `rank` and `world_size` distribute indices round-robin. Set
+`random_sampling` to `true` to shuffle each rank's slices without replacement on
+each pass. The default is `false`. Whole-array mode still yields one sample on rank 0.
+The converted dictionary API
+exposes the same ndarray under `"array"`, independent of `image_format`.
+
+The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
+Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
+16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
+metadata fails at startup. A sample that fails to decode is logged and skipped.
+
+In slice mode, when concurrent tasks need the same eligible
+compressed chunk, one task decodes it and the others reuse the decoded bytes.
+Each pass can retain 16 MiB of decoded chunks for regular, unsharded arrays
+when the rank stride permits reuse and all decoded chunks covering one slice fit
+in that budget. Other layouts use direct subset reads. Returned ndarrays stay
+valid after cache eviction.
+
+A single `(37, 721, 1440)` float32 sample occupies about 147 MiB. When reading
+large slices, lower `DATAGO_MAX_TASKS` to limit concurrent loads and
+`samples_buffer_size` to limit queued results. Both use memory in addition to
+the decoded-chunk cache.
+
+#### Benchmark Zarr readers
+
+From the checkout, compare Datago with TensorStore, Zarr-Python, and Zarr-Python
+using the Rust `zarrs` codec pipeline. The comparison packages are installed
+only for the benchmark invocation.
+
+```bash
+for chunk_samples in 1 8; do
+  uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
+    python/benchmark_zarr.py --workers 8 --repeats 5 --chunk-samples "$chunk_samples"
+done
+```
+
+The script generates a temporary, seeded 64 MiB Zarr v3 array and streams 512
+sequential `uint16` slices per reader. The commands above compare one and eight
+samples per compressed chunk. Each reader first checks every slice against
+the generated values. Timed passes use a warm filesystem cache, reopen the
+array, and rotate reader order. The table gives median elapsed time, samples/s
+and decoded MiB/s over `--repeats` passes. `--workers` limits concurrent sample
+requests; each library uses its defaults for internal codec and I/O threads.
+
+For local Zarr reads, start with one in-flight load per **physical CPU core**
+available to the process. On an 8-core CPU with 16 hardware threads, try
+`DATAGO_MAX_TASKS=8` in your application or `--workers 8` in this benchmark.
+The benchmark sets `DATAGO_MAX_TASKS` from that flag (default 4). In an
+application, the Zarr reader defaults to the available logical CPU count when
+the variable is unset.
+
+On a Ryzen 9 5900HX (8 physical cores), 8 tasks delivered 34,313 samples/s
+with one sample per chunk, within 6% of the peak at 12 tasks. With eight
+samples per chunk, try more in-flight slices so workers can decode different
+chunks concurrently: 8, 16, and 32 tasks delivered 5,677, 10,888, and 15,139
+samples/s respectively. These are medians of seven warm-cache passes with the
+output buffer held at 16 samples. Use your own chunk layout when tuning.
 
 ## Process images on the fly
 
