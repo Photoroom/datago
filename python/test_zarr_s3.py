@@ -15,7 +15,7 @@ from datago import DatagoClient
 zarr = pytest.importorskip("zarr", minversion="3")
 
 
-def serve_store(root, port, failure_status, release_failure):
+def serve_store(root, port, gated_key, failure_status, release):
     class Handler(BaseHTTPRequestHandler):
         def do_HEAD(self):
             self.serve_object()
@@ -25,11 +25,13 @@ def serve_store(root, port, failure_status, release_failure):
 
         def serve_object(self):
             path = root / self.path.removeprefix("/bucket/")
-            if self.path.endswith("/c/2/0") and failure_status:
-                # Let Python consume the preceding slices before the worker fails.
-                release_failure.wait(10)
-                self.send_error(failure_status)
-                return
+            if gated_key and self.path.endswith(gated_key):
+                if not release.wait(10):
+                    self.send_error(408)
+                    return
+                if failure_status:
+                    self.send_error(failure_status)
+                    return
             if not path.resolve().is_relative_to(root) or not path.is_file():
                 self.send_error(404)
                 return
@@ -63,8 +65,9 @@ def s3_store(tmp_path, monkeypatch, request):
     ctx = multiprocessing.get_context("spawn")
     port_rx, port_tx = ctx.Pipe(duplex=False)
     release = ctx.Event()
+    gated_key, status = request.param or (None, None)
     server = ctx.Process(
-        target=serve_store, args=(tmp_path, port_tx, request.param, release)
+        target=serve_store, args=(tmp_path, port_tx, gated_key, status, release)
     )
     server.start()
     port_tx.close()
@@ -76,7 +79,7 @@ def s3_store(tmp_path, monkeypatch, request):
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
         monkeypatch.setenv("DATAGO_MAX_TASKS", "1")
-        yield release, request.param
+        yield release, status
     finally:
         release.set()
         server.terminate()
@@ -84,17 +87,12 @@ def s3_store(tmp_path, monkeypatch, request):
         port_rx.close()
 
 
-def slice_reader(**source_options):
+def client(source_config):
     return DatagoClient(
         json.dumps(
             {
                 "source_type": "zarr",
-                "source_config": {
-                    "store": "s3://bucket/images",
-                    "array": "field",
-                    "whole_array": False,
-                    **source_options,
-                },
+                "source_config": source_config,
                 "limit": 100,
                 "samples_buffer_size": 1,
             }
@@ -102,7 +100,41 @@ def slice_reader(**source_options):
     )
 
 
-@pytest.mark.parametrize("s3_store", [403, 503], indirect=True)
+def slice_reader(**options):
+    return client(
+        {
+            "store": "s3://bucket/images",
+            "array": "field",
+            "whole_array": False,
+            **options,
+        }
+    )
+
+
+@pytest.mark.parametrize("s3_store", [("/a.zarr/0/zarr.json", None)], indirect=True)
+def test_s3_manifest_loads_whole_stores_concurrently(tmp_path, s3_store, monkeypatch):
+    monkeypatch.setenv("DATAGO_MAX_TASKS", "2")
+    stores = ["s3://bucket/a.zarr", "s3://bucket/b.ome.zarr"]
+    (tmp_path / "stores.txt").write_text("\n".join(stores))
+    expected = {}
+    for n, store in enumerate(stores):
+        image = np.arange(24, dtype="uint16").reshape(2, 3, 4) + n * 100
+        group = zarr.open_group(str(tmp_path / store.rsplit("/", 1)[1]), mode="w")
+        group.create_array("0", data=image, chunks=(1, 2, 2))
+        expected[store + "/0"] = image
+    reader = client({"store": "s3://bucket/stores.txt"})
+    # Opening the first store is gated. The second image must arrive independently.
+    release, _ = s3_store
+    for store in reversed(stores):
+        sample = reader.get_sample(timeout=5)
+        assert sample.id == store + "/0"
+        assert not sample.array.flags.writeable
+        np.testing.assert_array_equal(sample.array, expected[sample.id], strict=True)
+        release.set()
+    assert reader.get_sample(timeout=5) is None
+
+
+@pytest.mark.parametrize("s3_store", [("/c/2/0", 403), ("/c/2/0", 503)], indirect=True)
 def test_sharded_s3_failure_after_valid_and_missing_chunks(tmp_path, s3_store):
     arr = zarr.create_array(
         store=str(tmp_path / "images"),
