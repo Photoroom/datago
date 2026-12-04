@@ -53,12 +53,20 @@ fn shared_chunk_cache(
         return None;
     }
     let shape = array.chunk_shape(&vec![0; array.dimensionality()]).ok()?;
-    let size = shape
+    if shape[0].get().min(array.shape()[0]) <= stride as u64 {
+        return None;
+    }
+    let chunk_bytes = shape
         .iter()
         .try_fold(array.data_type().fixed_size()? as u64, |bytes, dim| {
             bytes.checked_mul(dim.get())
         })?;
-    (shape[0].get().min(array.shape()[0]) > stride as u64 && size <= CACHE_BYTES).then(|| {
+    // One slice intersects a single leading-axis chunk and the entire trailing grid.
+    let slice_chunk_bytes = array.chunk_grid_shape()[1..]
+        .iter()
+        .copied()
+        .try_fold(chunk_bytes, u64::checked_mul)?;
+    (slice_chunk_bytes <= CACHE_BYTES).then(|| {
         Arc::new(ChunkCacheDecodedLruSizeLimit::new(
             array.clone(),
             CACHE_BYTES,
@@ -205,6 +213,28 @@ mod tests {
     use zarrs::storage::{
         storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter, store::MemoryStore,
     };
+
+    #[test]
+    fn slice_cache_budget_counts_every_intersecting_chunk() {
+        let store: Arc<dyn ReadableStorageTraits> = Arc::new(MemoryStore::new());
+        for (height, width, fits) in [(1024, 1024, true), (1025, 1024, false), (2048, 2048, false)]
+        {
+            let array = ArrayBuilder::new(
+                vec![8, height, width],
+                vec![4, 512, 512],
+                DataType::Float32,
+                0f32,
+            )
+            .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(1, false))])
+            .build(store.clone(), "/")
+            .unwrap();
+            assert_eq!(
+                shared_chunk_cache(&Arc::new(array), 1).is_some(),
+                fits,
+                "{height} x {width}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_slices_read_each_shared_chunk_once() {

@@ -22,10 +22,15 @@ def client(store, array, **options):
 
 @pytest.mark.parametrize("version", [2, 3])
 @pytest.mark.parametrize("auto", [True, False])
-def test_slices_match_zarr_python(tmp_path, version, auto):
+@pytest.mark.parametrize("chunk_samples", [1, 2])
+def test_slices_match_zarr_python(tmp_path, version, auto, chunk_samples):
     group = zarr.open_group(str(tmp_path), mode="w", zarr_format=version)
     a = group.create_array(
-        "field", shape=(5, 3, 5), chunks=(2, 2, 3), dtype="int32", fill_value=-7
+        "field",
+        shape=(5, 3, 5),
+        chunks=(chunk_samples, 2, 3),
+        dtype="int32",
+        fill_value=-7,
     )
     # Each slice crosses chunks, including a ragged edge and unwritten fill.
     a[:3, :2, :] = np.arange(30, dtype="int32").reshape(3, 2, 5)

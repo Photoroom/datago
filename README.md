@@ -386,9 +386,14 @@ metadata fails at startup. A sample that fails to decode is logged and skipped.
 In slice mode, when concurrent tasks need the same eligible
 compressed chunk, one task decodes it and the others reuse the decoded bytes.
 Each pass can retain 16 MiB of decoded chunks for regular, unsharded arrays
-when the rank stride permits reuse. Single-sample chunks, chunks larger than
-the cache, and sharded arrays use direct subset reads. Returned ndarrays stay
+when the rank stride permits reuse and all decoded chunks covering one slice fit
+in that budget. Other layouts use direct subset reads. Returned ndarrays stay
 valid after cache eviction.
+
+A single `(37, 721, 1440)` float32 sample occupies about 147 MiB. When reading
+large slices, lower `DATAGO_MAX_TASKS` to limit concurrent loads and
+`samples_buffer_size` to limit queued results. Both use memory in addition to
+the decoded-chunk cache.
 
 #### Benchmark Zarr readers
 
