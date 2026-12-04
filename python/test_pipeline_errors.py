@@ -14,12 +14,13 @@ from PIL import Image
 
 
 @contextmanager
-def serve(handler):
+def serve(handler, *, advertised_length=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             status, body = handler(self.path)
             self.send_response(status)
-            self.send_header("Content-Length", str(len(body)))
+            length = len(body) if advertised_length is None else advertised_length
+            self.send_header("Content-Length", str(length))
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -350,6 +351,47 @@ def test_successful_shard_limit_does_not_turn_feeder_shutdown_into_error(monkeyp
                 pass
         finally:
             client.stop()
+
+
+def test_missing_tar_padding_only_discards_cache_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATAGO_MAX_RETRIES", "1")
+    archive = io.BytesIO()
+    image = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(image, format="PNG")
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        entry = tarfile.TarInfo("one.png")
+        entry.size = len(image.getvalue())
+        tar.addfile(entry, io.BytesIO(image.getvalue()))
+    body = archive.getvalue()
+    requests = 0
+
+    def response(_):
+        nonlocal requests
+        requests += 1
+        # The tar end marker precedes the missing HTTP bytes.
+        return 200, body[:-512] if requests == 1 else body
+
+    with serve(response, advertised_length=len(body)) as url:
+        client = DatagoClient(
+            json.dumps(
+                {
+                    "source_type": "webdataset",
+                    "source_config": {
+                        "url": url + "/shard-{0..0}.tar",
+                        "reference_image_type": "png",
+                        "cache_dir": str(tmp_path),
+                        "cache_max_bytes": len(body),
+                    },
+                    "limit": 10,
+                    "samples_buffer_size": 1,
+                }
+            )
+        )
+        for expected_requests in (1, 2, 2):
+            client.start()
+            assert client.get_sample(timeout=5).id == "one"
+            assert client.get_sample(timeout=5) is None
+            assert requests == expected_requests
 
 
 @pytest.mark.parametrize("timeout", [-1, float("nan"), float("inf")])

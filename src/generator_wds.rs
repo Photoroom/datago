@@ -1,5 +1,7 @@
+use crate::disk_cache::{CacheFile, CachedSourceConfig, DiskCache};
+use crate::http_client::HttpSourceContext;
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
-use crate::source::{check_partition, default_world_size, LoadError, Source, SourceContext};
+use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::structs::{new_shared_client, BinaryFile, Sample, SharedClient, TarballSample};
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
 use crate::worker_wds;
@@ -12,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use bracoxide::explode;
+use futures::io::BufReader;
 use futures::AsyncReadExt;
 use futures::StreamExt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use tokio::io::BufReader;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tokio_util::io::StreamReader;
 
@@ -86,13 +88,33 @@ impl ShardOutput<'_> {
 
 async fn pull_tarballs(
     shared_client: &SharedClient,
+    cache: Option<&Arc<DiskCache>>,
     url: &str,
     config: &SourceWebDatasetConfig,
     output: &mut ShardOutput<'_>,
 ) -> Result<(), String> {
-    // Given the url to a given tarball, we'll download it and submit the samples on the fly to the worker pool
+    if let Some(cache) = cache {
+        let reader_cache = cache.clone();
+        let key = url.to_owned();
+        let file = tokio::task::spawn_blocking(move || reader_cache.open_file(&key))
+            .await
+            .ok()
+            .flatten();
+        if let Some(file) = file {
+            let result = read_shard(
+                blocking::Unblock::with_capacity(64 * 1024, file),
+                url,
+                config,
+                output,
+            )
+            .await;
+            if result.is_err() {
+                cache.remove_file(url);
+            }
+            return result.map(|_| ());
+        }
+    }
     debug!("dispatch_shards: downloading shard {url}");
-
     let auth_token = if config.auth_token.is_empty() {
         None
     } else {
@@ -107,7 +129,7 @@ async fn pull_tarballs(
 
     // Grab an async byte stream from the request, we'll try to untar the results on the fly
     let response = request_builder.send().await;
-    let response = match response {
+    let mut response = match response {
         Ok(resp) => resp,
         Err(e) => {
             error!("Failed to send request for {}: {}", url, e);
@@ -128,17 +150,88 @@ async fn pull_tarballs(
         ));
     }
 
-    // Convert the byte stream to an AsyncRead
-    let byte_stream = response.bytes_stream();
-    let stream_reader =
-        StreamReader::new(byte_stream.map(|res_bytes| res_bytes.map_err(std::io::Error::other)));
+    let mut stage =
+        if let Some(cache) = cache.filter(|_| response.status() == reqwest::StatusCode::OK) {
+            let cache = cache.clone();
+            let length = response.content_length();
+            tokio::task::spawn_blocking(move || cache.stage(length))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+    if stage.is_none() {
+        let stream = response
+            .bytes_stream()
+            .map(|result| result.map_err(std::io::Error::other));
+        return read_shard(StreamReader::new(stream).compat(), url, config, output)
+            .await
+            .map(|_| ());
+    }
+    let complete = {
+        let stream = futures::stream::try_unfold(
+            (&mut response, &mut stage),
+            |(response, stage)| async move {
+                Ok::<_, std::io::Error>(
+                    shard_chunk(response, stage)
+                        .await?
+                        .map(|bytes| (bytes, (response, stage))),
+                )
+            },
+        );
+        read_shard(
+            StreamReader::new(Box::pin(stream)).compat(),
+            url,
+            config,
+            output,
+        )
+        .await?
+    };
+    // Once all samples are queued, the remaining HTTP body only determines cache admission.
+    if complete {
+        while stage.is_some() {
+            match shard_chunk(&mut response, &mut stage).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => stage.take().unwrap().publish(url.to_owned()),
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
 
-    // Wrap in BufReader for the async Tar reader
-    let buf_reader = BufReader::new(stream_reader);
+async fn shard_chunk(
+    response: &mut reqwest::Response,
+    stage: &mut Option<CacheFile>,
+) -> std::io::Result<Option<bytes::Bytes>> {
+    let Some(bytes) = response.chunk().await.map_err(std::io::Error::other)? else {
+        return Ok(None);
+    };
+    if let Some(mut file) = stage.take() {
+        let bytes = bytes.clone();
+        *stage = tokio::task::spawn_blocking(move || match file.append(&bytes) {
+            Ok(true) => Some(file),
+            Ok(false) => None,
+            Err(error) => {
+                warn!("could not cache shard: {error}");
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    Ok(Some(bytes))
+}
 
-    // Create a tar archive reader from the decompressed stream
-    let archive = Archive::new(buf_reader.compat());
-
+async fn read_shard(
+    reader: impl futures::AsyncRead + Unpin + Send + Sync,
+    url: &str,
+    config: &SourceWebDatasetConfig,
+    output: &mut ShardOutput<'_>,
+) -> Result<bool, String> {
+    let archive = Archive::new(BufReader::new(reader));
     let mut entries = archive
         .entries()
         .map_err(|e| format!("Failed to fetch TarballSample: {e}"))?; // This returns a stream
@@ -186,7 +279,7 @@ async fn pull_tarballs(
             });
 
             if !output.send(current_files_for_sample).await {
-                return Ok(());
+                return Ok(false);
             }
 
             // Start a new sample
@@ -211,7 +304,7 @@ async fn pull_tarballs(
     }
     // Send the last collected sample if any
     if !current_files_for_sample.is_empty() && !output.send(current_files_for_sample).await {
-        return Ok(());
+        return Ok(false);
     }
     if output.skip > 0 {
         return Err(format!(
@@ -221,11 +314,12 @@ async fn pull_tarballs(
     }
 
     debug!("dispatch_shards (streaming): finished processing TarballSample {url}");
-    Ok(())
+    Ok(true)
 }
 
 async fn pull_tarballs_task(
     shared_client: Arc<SharedClient>,
+    cache: Option<Arc<DiskCache>>,
     url: serde_json::Value,
     retries: u8,
     samples_metadata_tx: kanal::Sender<TarballSample>,
@@ -246,7 +340,9 @@ async fn pull_tarballs_task(
         // A retry walks the same ordered shard, including the same rank filter.
         // Count successful queue sends, including work the decoder may skip.
         output.skip = output.published;
-        let Err(error) = pull_tarballs(&shared_client, url, &config, &mut output).await else {
+        let Err(error) =
+            pull_tarballs(&shared_client, cache.as_ref(), url, &config, &mut output).await
+        else {
             return Ok(());
         };
         debug!("Error pulling shard {url} on attempt {attempt}/{retries}: {error}");
@@ -322,6 +418,7 @@ async fn get_url_list(
 
 async fn tasks_from_shards(
     shared_client: Arc<SharedClient>,
+    cache: Option<Arc<DiskCache>>,
     samples_metadata_tx: kanal::Sender<TarballSample>,
     config: &SourceWebDatasetConfig,
     retries: u8,
@@ -351,6 +448,7 @@ async fn tasks_from_shards(
                 // All good, submit a new async task
                 tasks.spawn(pull_tarballs_task(
                     shared_client.clone(),
+                    cache.clone(),
                     url,
                     retries,
                     samples_metadata_tx.clone(),
@@ -417,36 +515,48 @@ const PREFETCH_ITEMS_PER_DOWNLOAD: usize = 16;
 /// Samples stored as groups of files in tar shards, streamed over HTTP.
 pub(crate) struct WebDatasetSource {
     config: SourceWebDatasetConfig,
+    cache: Option<Arc<DiskCache>>,
     http: Arc<SharedClient>,
     image_transform: Arc<Option<ARAwareTransform>>,
     encoding: ImageEncoding,
     retries: u8,
 }
 
-impl Source for WebDatasetSource {
+impl Source<HttpSourceContext<'_>> for WebDatasetSource {
     const NAME: &'static str = "WebDataset";
-    type Config = SourceWebDatasetConfig;
+    type Config = CachedSourceConfig<SourceWebDatasetConfig>;
     /// The files of one sample, already downloaded and untarred.
     type Item = TarballSample;
 
-    fn new(mut config: Self::Config, context: &SourceContext) -> Result<Self, String> {
-        check_partition(config.rank, config.world_size)?;
+    fn new(options: Self::Config, context: &HttpSourceContext<'_>) -> Result<Self, String> {
+        check_partition(options.source.rank, options.source.world_size)?;
+        // Shard keys are complete URLs. Changing the bearer token starts a fresh cache.
+        let cache = options.cache(context.job_cache, Some(&options.source.auth_token))?;
+        let mut config = options.source;
         if config.concurrent_downloads == 0 {
             info!("WDS: Defaulting to {DEFAULT_CONCURRENT_DOWNLOADS} concurrent_downloads");
             config.concurrent_downloads = DEFAULT_CONCURRENT_DOWNLOADS;
         }
         Ok(Self {
+            cache,
             config,
-            http: Arc::new(new_shared_client(context.max_connections)),
-            image_transform: context.image_transform.clone(),
-            encoding: context.encoding,
+            http: Arc::new(new_shared_client(context.settings.max_connections)),
+            image_transform: context.settings.image_transform.clone(),
+            encoding: context.settings.encoding,
             retries: max_retries_from_env(),
         })
     }
 
     /// List the shards, then download and untar several of them at once.
     async fn enumerate(&self, items: kanal::Sender<Self::Item>) -> Result<(), String> {
-        tasks_from_shards(self.http.clone(), items, &self.config, self.retries).await
+        tasks_from_shards(
+            self.http.clone(),
+            self.cache.clone(),
+            items,
+            &self.config,
+            self.retries,
+        )
+        .await
     }
 
     fn enumeration_threads(&self) -> usize {
@@ -496,10 +606,13 @@ mod tests {
 
     #[test]
     fn item_queue_scales_with_configured_downloads_and_output_buffer() {
-        let context = SourceContext {
-            image_transform: Arc::new(None),
-            encoding: ImageEncoding::default(),
-            max_connections: 16,
+        let context = HttpSourceContext {
+            settings: &crate::source::SourceContext {
+                image_transform: Arc::new(None),
+                encoding: ImageEncoding::default(),
+                max_connections: 16,
+            },
+            job_cache: &Default::default(),
         };
         for (downloads, expected_capacity) in [(0, 128), (1, 16), (16, 256)] {
             let config = serde_json::from_value(json!({
@@ -762,7 +875,9 @@ mod tests {
             let http = Arc::new(new_shared_client(2));
             let (sender, receiver) = kanal::bounded(2);
             let feeder =
-                tokio::spawn(async move { tasks_from_shards(http, sender, &config, 1).await });
+                tokio::spawn(
+                    async move { tasks_from_shards(http, None, sender, &config, 1).await },
+                );
             let received = (0..SAMPLE_COUNT)
                 .map(|_| receiver.recv_timeout(READ_TIMEOUT))
                 .collect::<Result<Vec<_>, _>>();
@@ -862,6 +977,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "items": [{"mediaLink": format!("{}/shard.tar", server.uri())}]
             })))
+            .expect(2)
             .mount(&server)
             .await;
         let attempts = AtomicUsize::new(0);
@@ -875,8 +991,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = client(format!("{}/listing", server.uri()), false, 0, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = client(format!("{}/listing", server.uri()), false, 0, 1);
+        client.source_config["cache_dir"] = json!(dir.path());
+        client.source_config["cache_max_bytes"] = json!(1 << 20);
         let expected = (0..4).map(|id| format!("{id:04}")).collect();
+        assert_eq!(ids(&collect(&client)), expected);
+        client.start();
         assert_eq!(ids(&collect(&client)), expected);
     }
 
@@ -895,6 +1016,7 @@ mod tests {
         let (sender, receiver) = kanal::bounded(8);
         pull_tarballs_task(
             Arc::new(new_shared_client(1)),
+            None,
             json!(format!("{}/compound.tar", server.uri())),
             1,
             sender.clone(),
