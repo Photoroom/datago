@@ -61,6 +61,30 @@ def test_rank_one_root_and_partition(tmp_path):
     assert sorted(seen) == [1, 3, 5]
 
 
+def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch):
+    # One load at a time makes the observed order match the enumeration order.
+    monkeypatch.setenv("DATAGO_MAX_TASKS", "1")
+    zarr.create_array(store=str(tmp_path), shape=(49,), chunks=(4,), dtype="uint8")
+    for rank in range(2):
+        reader = client(
+            tmp_path,
+            "/",
+            whole_array=False,
+            random_sampling=True,
+            rank=rank,
+            world_size=2,
+        )
+        passes = []
+        for _ in range(2):
+            reader.start()
+            indices = []
+            while (sample := reader.get_sample(timeout=10)) is not None:
+                indices.append(int(sample.id.removeprefix("/")))
+            assert sorted(indices) == list(range(rank, 49, 2))
+            passes.append(indices)
+        assert passes[0] != passes[1]
+
+
 @pytest.mark.parametrize("shape", [(0, 3), (2, 0)])
 def test_empty_axes(tmp_path, shape):
     zarr.create_array(store=str(tmp_path), shape=shape, chunks=(1, 1), dtype="uint8")
@@ -102,7 +126,7 @@ def test_whole_root_array_preserves_shape(tmp_path, shape):
         dtype="int16",
         fill_value=42,
     )
-    reader = client(tmp_path, "/", whole_array=True)
+    reader = client(tmp_path, "/", whole_array=True, random_sampling=True)
     sample = reader.get_sample_auto_convert(timeout=10)
     assert sample["id"] == "/"
     np.testing.assert_array_equal(sample["array"], a[...], strict=True)

@@ -372,7 +372,10 @@ Use `"/"` for a root array. In whole-array mode the sample ID is the array path
 Set `whole_array` to `false` in `source_config` to stream leading-axis slices.
 For a `(time, level, y, x)` array each sample has shape `(level, y, x)`.
 IDs include the index (for example `temperature/42` or `/42` for a root array).
-Optional `rank` and `world_size` distribute indices round-robin. The converted dictionary API
+Optional `rank` and `world_size` distribute indices round-robin. Set
+`random_sampling` to `true` to shuffle each rank's slices without replacement on
+each pass. The default is `false`. Whole-array mode still yields one sample on rank 0.
+The converted dictionary API
 exposes the same ndarray under `"array"`, independent of `image_format`.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.

@@ -1,7 +1,9 @@
 //! Read a local Zarr array as one sample or one sample per leading-axis index.
 use crate::source::{check_partition, default_world_size, Source, SourceContext};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
+use rand::Rng;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zarrs::array::{Array, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit};
@@ -15,6 +17,8 @@ pub(crate) struct Config {
     array: String,
     #[serde(default = "default_whole_array")]
     whole_array: bool,
+    #[serde(default)]
+    random_sampling: bool,
     #[serde(default)]
     rank: usize,
     #[serde(default = "default_world_size")]
@@ -115,7 +119,21 @@ impl Source for ZarrSource {
         } else {
             self.array.shape()[0]
         };
-        for index in (self.config.rank as u64..count).step_by(self.config.world_size) {
+        let stride = self.config.world_size as u64;
+        let mut swaps = HashMap::new();
+        for mut index in (self.config.rank as u64..count).step_by(self.config.world_size) {
+            if self.config.random_sampling {
+                // Lazy Fisher-Yates on this rank's indices. A limited pass only stores
+                // the swaps it needs, even for arrays with billions of slices.
+                let offset = rand::rng().random_range(0..=(count - 1 - index) / stride);
+                let current = swaps.remove(&index).unwrap_or(index);
+                index = if offset == 0 {
+                    current
+                } else {
+                    let pick = index + offset * stride;
+                    swaps.insert(pick, current).unwrap_or(pick)
+                };
+            }
             if items.as_async().send(index).await.is_err() {
                 break;
             }
@@ -208,6 +226,7 @@ mod tests {
                 store: PathBuf::default(),
                 array: "/".into(),
                 whole_array: false,
+                random_sampling: false,
                 rank: 0,
                 world_size: 1,
             },
