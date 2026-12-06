@@ -647,6 +647,45 @@ mod tests {
         archive.into_inner().unwrap()
     }
 
+    #[tokio::test]
+    async fn reads_pax_path_split_across_body_chunks() {
+        let mut archive = tar::Builder::new(Vec::new());
+        archive
+            .append_pax_extensions([("path", b"sample.txt".as_slice())])
+            .unwrap();
+        let payload = b"caption";
+        let mut header = tar::Header::new_ustar();
+        header.set_size(payload.len() as u64);
+        archive
+            .append_data(&mut header, "fallback.txt", payload.as_slice())
+            .unwrap();
+        let bytes = archive.into_inner().unwrap();
+
+        // The PAX record starts after the 512-byte header. Make the reader
+        // wait for more bytes twice while it is reading that same record.
+        let chunks = [&bytes[..516], &bytes[516..520], &bytes[520..]];
+        let stream = futures::stream::iter(chunks).then(|chunk| async move {
+            tokio::task::yield_now().await;
+            Ok::<_, std::io::Error>(chunk)
+        });
+        let reader = StreamReader::new(Box::pin(stream)).compat();
+        let config = serde_json::from_value(json!({"url": "fixture.tar"})).unwrap();
+        let (sender, receiver) = kanal::unbounded_async();
+        let mut output = ShardOutput {
+            sender: &sender,
+            published: 0,
+            skip: 0,
+        };
+        assert!(read_shard(reader, "fixture.tar", &config, &mut output)
+            .await
+            .unwrap());
+        assert_eq!(output.published, 1);
+        let sample = receiver.recv().await.unwrap();
+        assert_eq!(sample.content.len(), 1);
+        assert_eq!(sample.content[0].filename, "sample.txt");
+        assert_eq!(sample.content[0].buffer, payload);
+    }
+
     async fn fixture(fail_second_shard: bool) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
