@@ -20,34 +20,41 @@ from zarr.codecs import ZstdCodec
 from benchmark_zarr import READERS, codec_config
 from datago import DatagoClient
 
-SIZE = 224
+GEOMETRIES = {"448x672-224": (448, 672, 224), "2048x2048-512": (2048, 2048, 512)}
 
 
-def transform(chw, method=Image.Resampling.LANCZOS):
+def transform(chw, size, method=Image.Resampling.LANCZOS):
     rgb = Image.merge("RGB", tuple(Image.fromarray(plane) for plane in chw))
-    image = ImageOps.fit(rgb, (SIZE, SIZE), method=method)
+    image = ImageOps.fit(rgb, (size, size), method=method)
     return np.asarray(image)
 
 
-def native_box_view(array):
-    # Crop the central 448 columns, average 2x2 blocks, then read directly as HWC.
-    crop = array[..., 112:560]
-    factors = (1,) * (array.rank - 2) + (2, 2)
+def native_box_view(array, size):
+    height, width = array.shape[-2:]
+    left = (width - height) // 2
+    crop = array[..., left : left + height]
+    factor = height // size
+    factors = (1,) * (array.rank - 2) + (factor, factor)
     downsampled = ts.downsample(crop, factors, method="mean")
     axes = list(range(array.rank))
     return downsampled.transpose([*axes[:-3], *axes[-2:], axes[-3]])
 
 
-def expected_box(chw):
-    blocks = chw[:, :, 112:560].reshape(3, SIZE, 2, SIZE, 2)
+def expected_box(chw, size):
+    channels, height, width = chw.shape
+    left = (width - height) // 2
+    factor = height // size
+    blocks = chw[:, :, left : left + height].reshape(
+        channels, size, factor, size, factor
+    )
     return blocks.mean(axis=(2, 4)).round().astype(np.uint8).transpose(1, 2, 0)
 
 
-def fixture(root, count, collection):
+def fixture(root, count, collection, height, width):
     # Smooth bands plus noise exercise both the image filter and compression.
     rng = np.random.default_rng(42)
-    data = rng.integers(32, size=(count, 3, 448, 672), dtype=np.uint8)
-    y, x = np.indices(data.shape[-2:])
+    data = rng.integers(32, size=(count, 3, height, width), dtype=np.uint8)
+    y, x = np.ogrid[:height, :width]
     for c in range(3):
         data[:, c] += ((x // 3 + y // 2 + 57 * c) % 224).astype(np.uint8)
 
@@ -68,7 +75,7 @@ def fixture(root, count, collection):
     return data
 
 
-def datago_pass(root, count, workers, collection, resize, consume):
+def datago_pass(root, count, workers, collection, resize, size, consume):
     config = {
         "source_type": "zarr",
         "source_config": {"store": str(root), "array": "/", "whole_array": collection},
@@ -79,7 +86,7 @@ def datago_pass(root, count, workers, collection, resize, consume):
     if resize:
         config["image_config"] = {
             "crop_and_resize": True,
-            "default_image_size": SIZE,
+            "default_image_size": size,
             "downsampling_ratio": 16,
             "min_aspect_ratio": 1.0,
             "max_aspect_ratio": 1.0,
@@ -94,7 +101,9 @@ def datago_pass(root, count, workers, collection, resize, consume):
         client.stop()
 
 
-async def reference_pass(reader, root, count, workers, collection, workload, consume):
+async def reference_pass(
+    reader, root, count, workers, collection, workload, size, consume
+):
     context = ts.Context() if reader.startswith("tensorstore") else None
     native = reader == "tensorstore-native"
 
@@ -105,7 +114,7 @@ async def reference_pass(reader, root, count, workers, collection, workload, con
                 open=True,
                 context=context,
             )
-            return native_box_view(array) if native else array
+            return native_box_view(array, size) if native else array
         return await open_zarr(store=str(path), mode="r")
 
     # Open a stack once. For collections, include discovery and open each array
@@ -131,7 +140,7 @@ async def reference_pass(reader, root, count, workers, collection, workload, con
                     if workload == "box"
                     else Image.Resampling.LANCZOS
                 )
-                pixels = await asyncio.to_thread(transform, pixels, method)
+                pixels = await asyncio.to_thread(transform, pixels, size, method)
             consume(i, pixels)
 
     await asyncio.gather(*(worker() for _ in range(workers)))
@@ -139,10 +148,13 @@ async def reference_pass(reader, root, count, workers, collection, workload, con
 
 async def benchmark(args, root):
     collection = args.layout == "collection"
-    data = fixture(root, args.samples, collection)
-    expected_images = [transform(frame) for frame in data]
+    height, width, size = GEOMETRIES[args.geometry]
+    data = fixture(root, args.samples, collection, height, width)
+    expected_images = [transform(frame, size) for frame in data]
     os.environ["DATAGO_MAX_TASKS"] = str(args.workers)
-    print(f"{args.layout}: {args.samples} CHW RGB frames, {args.workers} in flight")
+    print(
+        f"{args.layout}: {args.samples} CHW RGB frames, {height}x{width} -> {size}x{size}, {args.workers} in flight"
+    )
     print(
         " ".join(
             f"{p}={version(p)}"
@@ -172,7 +184,7 @@ async def benchmark(args, root):
                     if run:
                         return
                     if workload == "box":
-                        expected = expected_box(data[i])
+                        expected = expected_box(data[i], size)
                         if reader == "tensorstore-native":
                             np.testing.assert_array_equal(value, expected, strict=True)
                         else:
@@ -184,7 +196,7 @@ async def benchmark(args, root):
                             assert np.abs(value.astype(np.int16) - expected).max() <= 1
                     elif workload == "lanczos" and reader == "datago":
                         assert (
-                            value.shape == (SIZE, SIZE, 3) and value.dtype == np.uint8
+                            value.shape == (size, size, 3) and value.dtype == np.uint8
                         )
                         diff = np.abs(value.astype(np.int16) - expected_images[i])
                         if diff.mean() > 1:
@@ -207,6 +219,7 @@ async def benchmark(args, root):
                         args.workers,
                         collection,
                         workload == "lanczos",
+                        size,
                         consume,
                     )
                 else:
@@ -218,6 +231,7 @@ async def benchmark(args, root):
                             args.workers,
                             collection,
                             workload,
+                            size,
                             consume,
                         )
                 elapsed = time.perf_counter() - start
@@ -233,12 +247,13 @@ async def benchmark(args, root):
             )
         if workload == "lanczos":
             print(
-                f"Datago vs Pillow: mean abs error {abs_sum / (args.samples * SIZE**2 * 3):.4f}, max {max_error}"
+                f"Datago vs Pillow: mean abs error {abs_sum / (args.samples * size**2 * 3):.4f}, max {max_error}"
             )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--geometry", choices=GEOMETRIES, default="448x672-224")
     parser.add_argument("--layout", choices=["stack", "collection"], default="stack")
     parser.add_argument("--samples", type=int, default=256)
     parser.add_argument("--workers", type=int, default=8)
