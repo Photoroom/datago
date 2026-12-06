@@ -4,6 +4,11 @@ use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use std::sync::Arc;
 
+pub(crate) struct HttpSourceContext<'a> {
+    pub settings: &'a crate::source::SourceContext,
+    pub job_cache: &'a crate::disk_cache::JobCache,
+}
+
 // We'll share a single connection pool across all worker threads
 #[derive(Clone)]
 pub struct SharedClient {

@@ -75,14 +75,14 @@ pub struct DatagoClient {
 }
 
 struct ClientRuntime {
-    zarr_cache: crate::disk_cache::JobCache,
+    job_cache: crate::disk_cache::JobCache,
     state: Mutex<ClientState>,
 }
 
 impl Default for ClientRuntime {
     fn default() -> Self {
         Self {
-            zarr_cache: Default::default(),
+            job_cache: Default::default(),
             state: Mutex::new(ClientState {
                 lifecycle: ClientLifecycle::Idle,
                 generation: 0,
@@ -237,27 +237,6 @@ impl DatagoClient {
         if let Some(error) = &self.config_error {
             return Err(DatagoError::Configuration(error.clone()));
         }
-        let engine = match self.source_type {
-            SourceType::Zarr => {
-                source::launch_with_context::<crate::generator_zarr::ZarrSource, _>(
-                    &self.source_config,
-                    &self.runtime.as_ref().unwrap().zarr_cache,
-                    self.samples_buffer,
-                    self.limit,
-                )
-            }
-            SourceType::File => self.launch::<FileSource>(),
-            SourceType::Db => self.launch::<DbSource>(),
-            SourceType::WebDataset => self.launch::<WebDatasetSource>(),
-            SourceType::Invalid => Err(DatagoError::Configuration("invalid source type".into())),
-        }?;
-        state.generation = state.generation.wrapping_add(1);
-        state.lifecycle = ClientLifecycle::Running(engine);
-        Ok(())
-    }
-
-    /// Start one pass over source `S` with this client's settings.
-    fn launch<S: Source>(&self) -> Result<DatagoEngine, DatagoError> {
         let context = SourceContext {
             image_transform: Arc::new(self.image_transform.clone()),
             encoding: ImageEncoding {
@@ -268,9 +247,33 @@ impl DatagoClient {
             },
             max_connections: self.max_connections,
         };
-        source::launch::<S>(
+        let job_cache = &self.runtime.as_ref().unwrap().job_cache;
+        let http = crate::http_client::HttpSourceContext {
+            settings: &context,
+            job_cache,
+        };
+        let engine = match self.source_type {
+            SourceType::Zarr => self.launch::<crate::generator_zarr::ZarrSource, _>(job_cache),
+            SourceType::File => source::launch::<FileSource>(
+                &self.source_config,
+                &context,
+                self.samples_buffer,
+                self.limit,
+            ),
+            SourceType::Db => self.launch::<DbSource, _>(&http),
+            SourceType::WebDataset => self.launch::<WebDatasetSource, _>(&http),
+            SourceType::Invalid => Err(DatagoError::Configuration("invalid source type".into())),
+        }?;
+        state.generation = state.generation.wrapping_add(1);
+        state.lifecycle = ClientLifecycle::Running(engine);
+        Ok(())
+    }
+
+    /// Start one pass over source `S` with this client's settings.
+    fn launch<S: Source<C>, C>(&self, context: &C) -> Result<DatagoEngine, DatagoError> {
+        source::launch_with_context::<S, _>(
             &self.source_config,
-            &context,
+            context,
             self.samples_buffer,
             self.limit,
         )

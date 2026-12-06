@@ -1,8 +1,10 @@
+use crate::disk_cache::DiskCache;
 use crate::image_processing;
 use crate::structs::{
     to_python_image_payload, to_python_image_payload_map, CocaEmbedding, ImagePayload,
     LatentPayload, Sample, SharedClient, UrlLatent,
 };
+use bytes::Bytes;
 use log::{error, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,6 +27,16 @@ pub async fn bytes_from_url(
     url: &str,
     auth_token: Option<&str>,
 ) -> Option<Vec<u8>> {
+    download_bytes(shared_client, url, auth_token)
+        .await
+        .map(|(bytes, _)| bytes.to_vec())
+}
+
+async fn download_bytes(
+    shared_client: &SharedClient,
+    url: &str,
+    auth_token: Option<&str>,
+) -> Option<(Bytes, bool)> {
     // Retry on the request a few times
     let timeout = std::time::Duration::from_secs(120);
     let _permit = shared_client.semaphore.acquire().await.ok()?;
@@ -46,73 +58,83 @@ pub async fn bytes_from_url(
     if !response.status().is_success() {
         return None;
     }
-    response.bytes().await.ok().map(|bytes| bytes.to_vec())
+    let complete = response.status() == reqwest::StatusCode::OK;
+    response.bytes().await.ok().map(|bytes| (bytes, complete))
 }
 
-async fn image_from_url(
-    client: &SharedClient,
-    url: &str,
-    retries: u8,
-) -> Result<image::DynamicImage, image::ImageError> {
-    // Retry on the fetch and decode a few times, could happen that we get a broken packet
-    for _ in 0..retries {
-        if let Some(bytes) = bytes_from_url(client, url, None).await {
-            match image_processing::decode_image(|| image::load_from_memory(&bytes)) {
-                Ok(image) => return Ok(image),
-                Err(e) => {
-                    warn!("Failed to decode image from URL: {url}. Retrying");
-                    warn!("Error: {e:?}");
+struct PayloadReader<'a> {
+    http: &'a SharedClient,
+    cache: Option<&'a Arc<DiskCache>>,
+}
+
+impl PayloadReader<'_> {
+    async fn read<T>(
+        &self,
+        url: &str,
+        retries: u8,
+        decode: impl Fn(&[u8]) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        if let Some(cache) = self.cache {
+            let cache = cache.clone();
+            let key = url.to_owned();
+            if let Some(bytes) = tokio::task::spawn_blocking(move || cache.get(&key))
+                .await
+                .ok()
+                .flatten()
+            {
+                if let Ok(value) = decode(&bytes) {
+                    return Ok(value);
                 }
             }
         }
-    }
-    Err(image::ImageError::IoError(std::io::Error::other(
-        "Failed to fetch image bytes",
-    )))
-}
-
-async fn payload_from_url(
-    client: &SharedClient,
-    url: &str,
-    retries: i32,
-) -> Result<Vec<u8>, std::io::Error> {
-    // Retry on the fetch and decode a few times, could happen that we get a broken packet
-    for _ in 0..retries {
-        match bytes_from_url(client, url, None).await {
-            Some(bytes) => {
-                return Ok(bytes);
-            }
-            None => {
-                warn!("Failed to get bytes from URL: {url}. Retrying");
+        for _ in 0..retries {
+            if let Some((bytes, complete)) = download_bytes(self.http, url, None).await {
+                match decode(&bytes) {
+                    Ok(value) => {
+                        if let Some(cache) = self.cache.filter(|_| complete) {
+                            let cache = cache.clone();
+                            let key = url.to_owned();
+                            let _ = tokio::task::spawn_blocking(move || cache.insert(&key, bytes))
+                                .await;
+                        }
+                        return Ok(value);
+                    }
+                    Err(error) => {
+                        warn!("Failed to decode image from URL: {url}. Retrying: {error}")
+                    }
+                }
             }
         }
+        Err(std::io::Error::other("Failed to fetch payload"))
     }
-    Err(std::io::Error::other("Failed to fetch bytes buffer"))
 }
 
 async fn image_payload_from_url(
-    client: &SharedClient,
+    client: &PayloadReader<'_>,
     url: &str,
     img_tfm: &Option<image_processing::ARAwareTransform>,
     aspect_ratio: &String,
     retries: u8,
     encoding: image_processing::ImageEncoding,
 ) -> Result<ImagePayload, image::ImageError> {
-    match image_from_url(client, url, retries).await {
-        Ok(new_image) => {
-            image_processing::image_to_payload(new_image, img_tfm, aspect_ratio, encoding).await
-        }
-        Err(e) => Err(e),
-    }
+    let image = client
+        .read(url, retries, |bytes| {
+            image_processing::decode_image(|| image::load_from_memory(bytes))
+                .map_err(std::io::Error::other)
+        })
+        .await?;
+    image_processing::image_to_payload(image, img_tfm, aspect_ratio, encoding).await
 }
 
 pub(crate) async fn pull_sample(
-    client: Arc<SharedClient>,
+    http: &SharedClient,
+    cache: Option<&Arc<DiskCache>>,
     sample_json: serde_json::Value,
     img_tfm: Arc<Option<image_processing::ARAwareTransform>>,
     retries: u8,
     encoding: image_processing::ImageEncoding,
 ) -> Result<Sample, ()> {
+    let client = PayloadReader { http, cache };
     // Deserialize the sample metadata
     let sample: SampleMetadata = serde_json::from_value(sample_json).map_err(|error| {
         error!("Invalid sample metadata: {error}");
@@ -211,7 +233,10 @@ pub(crate) async fn pull_sample(
                 }
             } else {
                 // Vanilla latents, pure binary payloads
-                match payload_from_url(&client, &latent.file_direct_url, 5).await {
+                match client
+                    .read(&latent.file_direct_url, 5, |bytes| Ok(bytes.to_vec()))
+                    .await
+                {
                     Ok(latent_payload) => {
                         latents.insert(
                             latent.latent_type.clone(),
@@ -349,7 +374,7 @@ mod tests {
 
         // Sort results by completion time to analyze concurrency
         let mut sorted_results = results;
-        sorted_results.sort_by(|a, b| a.3.cmp(&b.3));
+        sorted_results.sort_by_key(|result| result.3);
 
         // Calculate the timing to verify semaphore limiting
         let first_request_start = sorted_results[0].2;
