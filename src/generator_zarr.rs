@@ -7,7 +7,7 @@ use crate::image_processing::{image_to_payload, ARAwareTransform, ImageEncoding}
 use crate::source::{check_partition, default_world_size, CachedSourceContext, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use futures::{stream, StreamExt};
-use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use rand::{seq::SliceRandom, Rng};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
@@ -200,7 +200,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             .step_by(config.world_size)
             .collect();
         if config.random_sampling {
-            stores.shuffle(&mut config.rng());
+            stores.shuffle(&mut crate::source::sampling_rng(config.seed));
         }
         Ok(Self {
             reader,
@@ -304,14 +304,11 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
 }
 
 impl Config {
-    fn rng(&self) -> StdRng {
-        self.seed
-            .map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64)
-    }
-
     fn indices(&self, count: u64) -> impl Iterator<Item = u64> {
         let stride = self.world_size as u64;
-        let mut rng = self.random_sampling.then(|| self.rng());
+        let mut rng = self
+            .random_sampling
+            .then(|| crate::source::sampling_rng(self.seed));
         let mut swaps = HashMap::new();
         (self.rank as u64..count)
             .step_by(self.world_size)

@@ -33,7 +33,8 @@ def test_wds_basic_functionality():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,  # Reduced for testing
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -94,7 +95,8 @@ def test_wds_image_properties():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -141,7 +143,8 @@ def test_wds_with_image_processing():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -187,7 +190,8 @@ def test_wds_attributes_structure():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -227,7 +231,8 @@ def test_wds_sample_consistency():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },

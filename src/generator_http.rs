@@ -5,6 +5,7 @@ use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::worker_http;
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
 use log::{debug, warn};
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
 use reqwest::header::AUTHORIZATION;
@@ -82,6 +83,7 @@ pub struct SourceDBConfig {
 
     #[serde(default)]
     pub random_sampling: bool,
+    pub seed: Option<u64>,
 
     #[serde(default)]
     pub rank: usize,
@@ -313,7 +315,9 @@ fn build_request(source_config: SourceDBConfig) -> DbRequest {
         max_pixel_count: maybe_add_int(source_config.max_pixel_count),
         duplicate_state: maybe_add_int(source_config.duplicate_state),
         attributes: source_config.attributes,
-        random_sampling: source_config.random_sampling,
+        // The server randomizes independently on each request. Seeded reads
+        // use its stable cursor listing and shuffle each page locally.
+        random_sampling: source_config.random_sampling && source_config.seed.is_none(),
         partition: if source_config.world_size > 1 {
             format!("{}", source_config.rank)
         } else {
@@ -361,22 +365,24 @@ async fn pull_and_dispatch_pages(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Token {api_key}")).map_err(|error| error.to_string())?,
     );
+    let mut rng = source_config
+        .seed
+        .filter(|_| source_config.random_sampling)
+        .map(StdRng::seed_from_u64);
     let mut request = build_request(source_config)
         .get_http_request(&api_url, &api_key)
         .await;
     while !samples_metadata_tx.is_disconnected() {
-        let response = get_response(shared_client.clone(), &request).await?;
+        let mut response = get_response(shared_client.clone(), &request).await?;
         let results = response
-            .get("results")
-            .and_then(serde_json::Value::as_array)
+            .get_mut("results")
+            .and_then(serde_json::Value::as_array_mut)
             .ok_or("metadata page must contain a results array")?;
-        for sample in results {
-            if samples_metadata_tx
-                .as_async()
-                .send(sample.clone())
-                .await
-                .is_err()
-            {
+        if let Some(rng) = &mut rng {
+            results.shuffle(rng);
+        }
+        for sample in results.drain(..) {
+            if samples_metadata_tx.as_async().send(sample).await.is_err() {
                 return Ok(());
             }
         }
@@ -481,6 +487,7 @@ mod tests {
             max_pixel_count: 1000000,
             duplicate_state: 1,
             attributes: "attr=val".to_string(),
+            seed: None,
             random_sampling: false,
             rank: 1,
             world_size: 2,
@@ -543,6 +550,7 @@ mod tests {
             max_pixel_count: 0,
             duplicate_state: -1,
             attributes: "".to_string(),
+            seed: None,
             random_sampling: true,
             rank: 0,
             world_size: 1,
@@ -670,6 +678,7 @@ mod tests {
             max_pixel_count: 0,
             duplicate_state: -1,
             attributes: "".to_string(),
+            seed: None,
             random_sampling: true,
             rank: 2, // This is the problematic part
             world_size: 1,

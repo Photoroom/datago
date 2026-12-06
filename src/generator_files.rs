@@ -14,6 +14,7 @@ pub struct SourceFileConfig {
 
     #[serde(default)]
     pub random_sampling: bool,
+    pub seed: Option<u64>,
 
     #[serde(default)]
     pub rank: usize,
@@ -105,7 +106,7 @@ fn enumerate_files(
             files = files.drain(start..end).collect();
         }
         if source_config.random_sampling {
-            files.shuffle(&mut rand::rng());
+            files.shuffle(&mut crate::source::sampling_rng(source_config.seed));
         }
         Box::new(files.into_iter())
     } else {
@@ -345,6 +346,7 @@ mod tests {
         let (tx, rx) = kanal::bounded(100);
         let config = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 1,
@@ -394,6 +396,7 @@ mod tests {
             sender,
             SourceFileConfig {
                 root_path: dataset.path().to_string_lossy().into_owned(),
+                seed: None,
                 random_sampling: false,
                 rank: 0,
                 world_size: 1,
@@ -415,6 +418,7 @@ mod tests {
         let (tx, rx) = kanal::bounded(100);
         let config = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 1,
@@ -446,6 +450,7 @@ mod tests {
         let (tx1, rx1) = kanal::bounded(100);
         let config1 = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 2,
@@ -455,6 +460,7 @@ mod tests {
         let (tx2, rx2) = kanal::bounded(100);
         let config2 = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 1,
             world_size: 2,
@@ -495,56 +501,29 @@ mod tests {
     #[test]
     fn test_enumerate_files_random_sampling() {
         let temp_dir = TempDir::new().unwrap();
-        let temp_path = temp_dir.path();
-        let limit = 10;
-
-        create_test_images(temp_path, limit);
-
-        // Run twice with random sampling to see if order changes
-        let (tx1, rx1) = kanal::bounded(100);
-        let config1 = SourceFileConfig {
-            root_path: temp_path.to_string_lossy().to_string(),
-            random_sampling: true,
-            rank: 0,
-            world_size: 1,
+        create_test_images(temp_dir.path(), 24);
+        let enumerate = |seed| {
+            let config = SourceFileConfig {
+                root_path: temp_dir.path().to_string_lossy().to_string(),
+                random_sampling: true,
+                seed,
+                rank: 1,
+                world_size: 2,
+            };
+            let (tx, rx) = kanal::unbounded();
+            enumerate_files(tx, config).unwrap();
+            std::iter::from_fn(|| rx.recv().ok()).collect::<Vec<_>>()
         };
-
-        let (tx2, rx2) = kanal::bounded(100);
-        let config2 = SourceFileConfig {
-            root_path: temp_path.to_string_lossy().to_string(),
-            random_sampling: true,
-            rank: 0,
-            world_size: 1,
-        };
-
-        std::thread::spawn(move || {
-            enumerate_files(tx1, config1).unwrap();
-        });
-
-        std::thread::spawn(move || {
-            enumerate_files(tx2, config2).unwrap();
-        });
-
-        let mut files1 = Vec::new();
-        while let Ok(value) = rx1.recv() {
-            if let Some(path) = value.to_str() {
-                files1.push(path.to_string());
-            }
-        }
-
-        let mut files2 = Vec::new();
-        while let Ok(value) = rx2.recv() {
-            if let Some(path) = value.to_str() {
-                files2.push(path.to_string());
-            }
-        }
-
-        // Should find the same files but potentially in different order
-        assert_eq!(files1.len(), files2.len());
-
-        // Check that all files from first run are in second run
-        for file in &files1 {
-            assert!(files2.contains(file));
+        let first = enumerate(Some(0));
+        assert_eq!(first, enumerate(Some(0)));
+        assert_ne!(first, enumerate(Some(42)));
+        for seed in [Some(42), None] {
+            let mut other = enumerate(seed);
+            other.sort();
+            let mut expected = first.clone();
+            expected.sort();
+            assert_eq!(other, expected);
+            assert_eq!(other.len(), 12);
         }
     }
 
@@ -556,6 +535,7 @@ mod tests {
         let (tx, rx) = kanal::bounded(100);
         let config = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 1,

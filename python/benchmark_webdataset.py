@@ -141,7 +141,8 @@ def benchmark(
         "source_type": "webdataset",
         "source_config": {
             "url": url,
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": num_downloads,  # Number of concurrent TarballSample downloads and dispatch
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
