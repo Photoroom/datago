@@ -210,6 +210,7 @@ async fn directory_reuses_namespaced_metadata_and_chunks_after_restart() {
 async fn reads_s3_manifest_and_keeps_equal_store_names_in_different_buckets_distinct() {
     let (_env, s3) = mock_s3().await;
     let manifest = " s3://bucket/shared.zarr  \r\n\ns3://other/shared.zarr/\n";
+    let remote_manifest = format!("{manifest}nested/sibling.zarr/\n");
     Mock::given(method("GET"))
         .and(path("/bucket/lists/input.txt"))
         .and(header_exists("authorization"))
@@ -217,18 +218,21 @@ async fn reads_s3_manifest_and_keeps_equal_store_names_in_different_buckets_dist
             ResponseTemplate::new(200)
                 .insert_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
                 .insert_header("etag", "\"manifest\"")
-                .set_body_string(manifest),
+                .set_body_string(remote_manifest),
         )
         .mount(&s3)
         .await;
     mount_image(&s3, "/bucket/shared.zarr", &[10]).await;
     mount_image(&s3, "/other/shared.zarr", &[20]).await;
+    mount_image(&s3, "/bucket/lists/nested/sibling.zarr", &[30]).await;
     let reader = multi_reader(json!({"store": "s3://bucket/lists/input.txt"}));
     let expected = [
         ("s3://bucket/shared.zarr/0".into(), vec![10]),
         ("s3://other/shared.zarr/0".into(), vec![20]),
     ];
-    assert_eq!(images(&reader), expected);
+    let mut remote_expected = vec![("nested/sibling.zarr/0".into(), vec![30])];
+    remote_expected.extend_from_slice(&expected);
+    assert_eq!(images(&reader), remote_expected);
 
     // A local manifest of remote stores can use one disk cache too. There is
     // no S3 listing or manifest to remount after resetting the entire server.
@@ -271,5 +275,23 @@ async fn child_metadata_access_denial_fails_whole_array_and_slice_passes() {
             "{error}"
         );
         assert!(error.contains("403"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn incomplete_s3_credentials_fail_collection_passes() {
+    let (_env, _s3) = mock_s3().await;
+    std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("stores.txt");
+    std::fs::write(&manifest, "s3://bucket/image.zarr").unwrap();
+    for whole in [true, false] {
+        let reader = multi_reader(json!({"store": manifest, "whole_array": whole}));
+        let error = reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("s3://bucket/image.zarr"), "{error}");
+        assert!(error.contains("Missing SecretAccessKey"), "{error}");
     }
 }
