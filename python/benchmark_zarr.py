@@ -18,6 +18,15 @@ from datago import DatagoClient
 READERS = ("datago", "tensorstore", "zarr", "zarr+zarrs")
 
 
+def codec_config(reader):
+    if reader == "zarr+zarrs":
+        return {
+            "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
+            "codec_pipeline.strict": True,
+        }
+    return {"codec_pipeline.path": "zarr.core.codec_pipeline.BatchedCodecPipeline"}
+
+
 async def read_pass(reader, store, count, workers, consume):
     if reader == "datago":
         client = DatagoClient(
@@ -60,15 +69,7 @@ async def read_pass(reader, store, count, workers, consume):
             *(stream(lambda i: array[i].read()) for _ in range(workers))
         )
     else:
-        config = {
-            "codec_pipeline.path": "zarr.core.codec_pipeline.BatchedCodecPipeline"
-        }
-        if reader == "zarr+zarrs":
-            config = {
-                "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
-                "codec_pipeline.strict": True,
-            }
-        with zarr.config.set(config):
+        with zarr.config.set(codec_config(reader)):
             array = await zarr.api.asynchronous.open_array(store=str(store), mode="r")
             await asyncio.gather(*(stream(array.getitem) for _ in range(workers)))
 
