@@ -137,13 +137,14 @@ impl Source<JobCache> for ZarrSource {
         let config = &options.source;
         check_partition(config.rank, config.world_size)?;
         let mut s3 = S3Pool::default();
-        let manifest = config
-            .store
-            .ends_with(".txt")
+        let remote_store = config.store.starts_with("s3://");
+        let is_manifest = config.store.ends_with(".txt")
+            && (remote_store || !LocalPath::new(&config.store).is_dir());
+        let manifest = is_manifest
             .then(|| read_manifest(&config.store, &mut s3))
             .transpose()
             .map_err(|e| format!("cannot read manifest {}: {e}", config.store))?;
-        let remote = config.store.starts_with("s3://")
+        let remote = remote_store
             || manifest
                 .as_ref()
                 .is_some_and(|stores| stores.iter().any(|s| s.location.starts_with("s3://")));
@@ -311,9 +312,7 @@ impl StoreReader {
         stride: usize,
     ) -> Result<Arc<OpenArray>, OpenError> {
         let failure = Arc::new(OnceLock::new());
-        let store = self
-            .storage(location, failure.clone())
-            .map_err(|e| OpenError::Invalid(format!("cannot open store {location}: {e}")))?;
+        let store = self.storage(location, failure.clone())?;
         let array = Array::open(store.clone(), &self.path).map_err(|error| {
             let message = format!("cannot open {} in {location}: {error}", self.path);
             if let Some(e) = failure.get() {
@@ -387,11 +386,18 @@ impl StoreReader {
         &self,
         location: &str,
         failure: Arc<OnceLock<String>>,
-    ) -> Result<ReadableStorage, StoreError> {
+    ) -> Result<ReadableStorage, OpenError> {
         if !location.starts_with("s3://") {
-            return Ok(Arc::new(FilesystemStore::new(location)?));
+            let store = FilesystemStore::new(location)
+                .map_err(|e| OpenError::Invalid(format!("cannot open store {location}: {e}")))?;
+            return Ok(Arc::new(store));
         }
-        let (bucket, prefix) = self.s3.lock().unwrap().resolve(location)?;
+        let (name, prefix) = s3_location(location)
+            .map_err(|e| OpenError::Invalid(format!("invalid S3 store {location}: {e}")))?;
+        let bucket =
+            self.s3.lock().unwrap().bucket(&name).map_err(|e| {
+                OpenError::Fatal(format!("cannot initialize S3 for {location}: {e}"))
+            })?;
         let client: Arc<dyn ObjectStore> = bucket.client.clone();
         let store = AsyncObjectStore::new(PrefixStore::new(client, prefix));
         let mut store: ReadableStorage =
@@ -413,7 +419,8 @@ impl StoreReader {
     fn discover(&self, location: &str) -> Result<Vec<StoreSpec>, StoreError> {
         let mut stores = Vec::new();
         if location.starts_with("s3://") {
-            let (bucket, prefix) = self.s3.lock().unwrap().resolve(location)?;
+            let (name, prefix) = s3_location(location)?;
+            let bucket = self.s3.lock().unwrap().bucket(&name)?;
             let listing = match bucket.block_on(bucket.client.list_with_delimiter(Some(&prefix))) {
                 Ok(listing) => listing,
                 Err(zarrs_object_store::object_store::Error::NotFound { .. }) => return Ok(stores),
@@ -528,11 +535,14 @@ struct S3Bucket {
     runtime: Arc<S3Runtime>,
 }
 
+fn s3_location(location: &str) -> Result<(String, Path), StoreError> {
+    let url = url::Url::parse(location)?;
+    let name = url.host_str().ok_or("S3 URI needs a bucket name")?;
+    Ok((name.into(), Path::from_url_path(url.path())?))
+}
+
 impl S3Pool {
-    fn resolve(&mut self, location: &str) -> Result<(S3Bucket, Path), StoreError> {
-        let url = url::Url::parse(location)?;
-        let prefix = Path::from_url_path(url.path())?;
-        let name = url.host_str().ok_or("S3 URI needs a bucket name")?;
+    fn bucket(&mut self, name: &str) -> Result<S3Bucket, StoreError> {
         let client = match self.clients.entry(name.into()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Arc::new(
@@ -546,20 +556,21 @@ impl S3Pool {
                 .build()?;
             self.runtime = Some(Arc::new(S3Runtime(Some(runtime))));
         }
-        Ok((
-            S3Bucket {
-                client: client.clone(),
-                runtime: self.runtime.as_ref().unwrap().clone(),
-            },
-            prefix,
-        ))
+        Ok(S3Bucket {
+            client: client.clone(),
+            runtime: self.runtime.as_ref().unwrap().clone(),
+        })
     }
 }
 
 fn read_manifest(location: &str, s3: &mut S3Pool) -> Result<Vec<StoreSpec>, StoreError> {
-    let remote = location.starts_with("s3://");
-    let bytes = if remote {
-        let (bucket, path) = s3.resolve(location)?;
+    let remote = location
+        .starts_with("s3://")
+        .then(|| url::Url::parse(location))
+        .transpose()?;
+    let bytes = if remote.is_some() {
+        let (name, path) = s3_location(location)?;
+        let bucket = s3.bucket(&name)?;
         bucket.block_on(async { bucket.client.get(&path).await?.bytes().await })?
     } else {
         std::fs::read(location)?.into()
@@ -567,22 +578,24 @@ fn read_manifest(location: &str, s3: &mut S3Pool) -> Result<Vec<StoreSpec>, Stor
     let parent = LocalPath::new(location)
         .parent()
         .unwrap_or(LocalPath::new(""));
-    Ok(std::str::from_utf8(&bytes)?
+    std::str::from_utf8(&bytes)?
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|line| {
-            let location = if remote || line.starts_with("s3://") {
+            let location = if line.starts_with("s3://") || LocalPath::new(line).is_absolute() {
                 line.into()
+            } else if let Some(base) = &remote {
+                base.join(&format!("./{line}"))?.into()
             } else {
                 parent.join(line).to_string_lossy().into_owned()
             };
-            StoreSpec {
+            Ok(StoreSpec {
                 location,
                 id: line.trim_end_matches('/').into(),
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 struct CachedStore {
@@ -836,6 +849,17 @@ mod tests {
         let loaded = samples(config).await;
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "/0");
+    }
+
+    #[tokio::test]
+    async fn txt_directory_is_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("image.txt");
+        write_image(&store, "/0", 10);
+        let loaded = samples(serde_json::json!({"store": store})).await;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "/0");
+        assert_eq!(loaded[0].array.as_ref().unwrap().data[0], 10);
     }
 
     #[tokio::test]

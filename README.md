@@ -390,8 +390,10 @@ for _ in range(10):
 **Alpha support.** Set `store` to a single Zarr store, a local directory or S3
 prefix with immediate `*.zarr` children (including `*.ome.zarr`), or a local
 or S3 `.txt` manifest. A manifest lists one store path or `s3://` URI per line.
-Relative paths in a local manifest resolve from its directory. For a directory or
-prefix, an array found directly in the store takes precedence over child stores.
+Relative entries resolve from the manifest’s directory, in the same bucket for an
+S3 manifest. For example, `images/a.zarr` in `s3://bucket/train/list.txt` selects
+`s3://bucket/train/images/a.zarr`. For a directory or prefix, an array found
+directly in the store takes precedence over child stores.
 
 The defaults are `array: "0"` (OME-Zarr level 0) and `whole_array: true`.
 Each store yields one read-only NumPy ndarray with its original shape and dtype.
