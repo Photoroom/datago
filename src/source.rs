@@ -90,6 +90,12 @@ pub(crate) trait Source<C = SourceContext>: Send + Sync + Sized + 'static {
     }
 }
 
+/// Start a fresh shuffle for each pass, replaying the permutation when seeded.
+pub(crate) fn sampling_rng(seed: Option<u64>) -> rand::rngs::StdRng {
+    use rand::{rngs::StdRng, SeedableRng};
+    seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64)
+}
+
 /// Sources shard their samples over `world_size` ranks; one rank by default.
 pub(crate) fn default_world_size() -> usize {
     1

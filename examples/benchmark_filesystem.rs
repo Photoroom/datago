@@ -26,6 +26,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .value_parser(value_parser!(usize)),
         )
         .arg(
+            Arg::new("seed")
+                .long("seed")
+                .help("Shuffle file paths with this seed before loading")
+                .value_parser(value_parser!(u64)),
+        )
+        .arg(
             Arg::new("resize")
                 .long("crop-and-resize")
                 .help("Resize and center-crop to 1024 x 1024, matching the Python benchmark")
@@ -52,6 +58,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "samples_buffer_size": 256,
         "limit": limit,
     });
+    if let Some(seed) = args.get_one::<u64>("seed") {
+        config["source_config"]["random_sampling"] = json!(true);
+        config["source_config"]["seed"] = json!(seed);
+    }
     if resize {
         config["image_config"] = json!({
             "crop_and_resize": true, "default_image_size": 1024,

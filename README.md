@@ -139,6 +139,26 @@ slices of this deterministic ordering, then shuffle within their slice if reques
 Enumeration remains cancellable, but these modes need memory proportional to the
 number of candidate paths and have a longer startup on large trees.
 
+### Seeded shuffling
+
+Set `"random_sampling": true` and `"seed": 42` inside `source_config` to repeat
+the shuffle when the source listing and rank configuration are unchanged. The seed is an unsigned 64-bit
+integer, including zero. Omit it for a fresh shuffle, or use a different seed
+per epoch (for example, `42 + epoch`) when constructing the next client.
+
+| Source | What gets shuffled |
+| --- | --- |
+| File | The files assigned to the current rank. |
+| WebDataset | The shard launch order. Samples within each tar keep their archive order during enumeration. |
+| Zarr | The rank’s stores in a collection, or its leading-axis slices in a single array. |
+| DB | The results within each cursor page of the rank’s filtered listing. Page order is preserved. Set `page_size` above one to mix samples. Unseeded random reads use Dataroom’s random endpoint. |
+
+A DB run with a small `limit` draws from the first pages of the listing.
+
+Workers still deliver samples as they finish. For exact replay of the delivered
+IDs, use `DATAGO_MAX_TASKS=1` and, for WebDataset, `concurrent_downloads: 1`.
+With concurrent shard downloads, samples from different shards can interleave.
+
 ### Caching remote reads
 
 Set `cache_dir` and `cache_max_bytes` in `source_config` to reuse downloads across
@@ -299,6 +319,8 @@ config = {
     "source_config": {
         "sources": os.environ.get("DATAROOM_TEST_SOURCE", ""),
         "page_size": 500,
+        "random_sampling": True,
+        "seed": 42,
         "rank": 0,
         "world_size": 1,
     },
@@ -318,8 +340,7 @@ for _ in range(10):
 </details><details> <summary><strong>Local files</strong></summary>
 
 To test datago while serving local files (jpg, png, ..), code would look like the following.
-**Note that datago serving files with a lot of concurrent threads means that, even if random_sampling is not set,
-there will be some randomness in the sample ordering.**
+See [Seeded shuffling](#seeded-shuffling) for ordering with concurrent workers.
 
 ```python
 from datago import DatagoClient, initialize_logging
@@ -333,7 +354,8 @@ config = {
     "source_type": "file",
     "source_config": {
         "root_path": "myPath",
-        "random_sampling": False,  # True if used directly for training
+        "random_sampling": True,
+        "seed": 42,
         "rank": 0,  # Optional, distributed workloads are possible
         "world_size": 1,
     },
@@ -369,7 +391,8 @@ client_config = {
     "source_type": "webdataset",
     "source_config": {
         "url": url,
-        "random_sampling": False,
+        "random_sampling": True,
+        "seed": 42,
         "concurrent_downloads": 8,  # The number of TarballSamples which should be handled concurrently
         "rank": 0,
         "world_size": 1,
@@ -407,7 +430,7 @@ from datago import DatagoClient
 
 client = DatagoClient(json.dumps({
     "source_type": "zarr",
-    "source_config": {"store": "/data/images"},
+    "source_config": {"store": "/data/images", "random_sampling": True, "seed": 42},
     "samples_buffer_size": 2,
     "limit": 100,
 }))
