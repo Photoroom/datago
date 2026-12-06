@@ -5,21 +5,20 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-async fn image_from_path(path: &Path) -> Result<image::DynamicImage, image::ImageError> {
-    // The image decoder and std file reads are blocking. Keep them off Tokio's
-    // async worker threads so cancellation/channel handling can still progress.
-    let path = path.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(path)
-            .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?;
-        let reader = std::io::BufReader::new(file);
-        image_processing::decode_image(|| {
-            image::ImageReader::new(reader)
-                .with_guessed_format()?
-                .decode()
-        })
+fn decode_path(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))?;
+    let reader = std::io::BufReader::new(file);
+    image_processing::decode_image(|| {
+        image::ImageReader::new(reader)
+            .with_guessed_format()?
+            .decode()
     })
-    .await;
+}
+
+async fn image_from_path(path: &Path) -> Result<image::DynamicImage, image::ImageError> {
+    let path = path.to_owned();
+    let result = tokio::task::spawn_blocking(move || decode_path(&path)).await;
     match result {
         Ok(result) => result,
         // Decoding panics are contained above; unexpected task panics remain fatal.
@@ -33,12 +32,27 @@ async fn image_payload_from_path(
     img_tfm: &Option<image_processing::ARAwareTransform>,
     encoding: image_processing::ImageEncoding,
 ) -> Result<ImagePayload, image::ImageError> {
-    match image_from_path(path).await {
-        Ok(new_image) => {
-            image_processing::image_to_payload(new_image, img_tfm, &"".to_string(), encoding).await
-        }
-        Err(e) => Err(e),
-    }
+    to_payload(image_from_path(path).await, img_tfm, encoding).await
+}
+
+async fn to_payload(
+    decoded: image::ImageResult<image::DynamicImage>,
+    transform: &Option<image_processing::ARAwareTransform>,
+    encoding: image_processing::ImageEncoding,
+) -> image::ImageResult<ImagePayload> {
+    image_processing::image_to_payload(decoded?, transform, &String::new(), encoding).await
+}
+
+pub(crate) async fn load_on_worker(
+    path: &Path,
+    transform: &Option<image_processing::ARAwareTransform>,
+    encoding: image_processing::ImageEncoding,
+) -> Result<Sample, ()> {
+    debug!("Starting to process file: {}", path.display());
+    into_sample(
+        path,
+        to_payload(decode_path(path), transform, encoding).await,
+    )
 }
 
 pub(crate) async fn pull_sample(
@@ -47,8 +61,14 @@ pub(crate) async fn pull_sample(
     encoding: image_processing::ImageEncoding,
 ) -> Result<Sample, ()> {
     debug!("Starting to process file: {}", path.display());
-    let image = image_payload_from_path(&path, &img_tfm, encoding)
-        .await
+    into_sample(
+        &path,
+        image_payload_from_path(&path, &img_tfm, encoding).await,
+    )
+}
+
+fn into_sample(path: &Path, image: image::ImageResult<ImagePayload>) -> Result<Sample, ()> {
+    let image = image
         .map_err(|error| error!("Failed to load image from path {}: {error}", path.display()))?;
     Ok(Sample {
         array: None,

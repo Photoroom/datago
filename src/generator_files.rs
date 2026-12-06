@@ -128,6 +128,8 @@ fn enumerate_files(
 /// Images below a directory, one sample per file.
 pub(crate) struct FileSource {
     config: SourceFileConfig,
+    max_tasks: usize,
+    decode_on_worker: bool,
     image_transform: Arc<Option<ARAwareTransform>>,
     encoding: ImageEncoding,
 }
@@ -140,8 +142,12 @@ impl Source for FileSource {
 
     fn new(config: Self::Config, context: &SourceContext) -> Result<Self, String> {
         check_partition(config.rank, config.world_size)?;
+        let cpus = num_cpus::get();
+        let max_tasks = crate::worker_utils::max_tasks_from_env(cpus);
         Ok(Self {
             config,
+            max_tasks,
+            decode_on_worker: max_tasks <= cpus,
             image_transform: context.image_transform.clone(),
             encoding: context.encoding,
         })
@@ -156,9 +162,19 @@ impl Source for FileSource {
     }
 
     async fn load(&self, item: Self::Item) -> Result<Sample, LoadError> {
-        worker_files::pull_sample(item, self.image_transform.clone(), self.encoding)
-            .await
-            .map_err(|()| LoadError::Skip)
+        // A file pass owns its worker runtime. With a thread for every
+        // in-flight load, read, decode and transform can stay on that thread.
+        // Oversubscribed passes keep the blocking pool to overlap more reads.
+        let result = if self.decode_on_worker {
+            worker_files::load_on_worker(&item, &self.image_transform, self.encoding).await
+        } else {
+            worker_files::pull_sample(item, self.image_transform.clone(), self.encoding).await
+        };
+        result.map_err(|()| LoadError::Skip)
+    }
+
+    fn max_tasks(&self) -> usize {
+        self.max_tasks
     }
 }
 
