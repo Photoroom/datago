@@ -7,7 +7,7 @@ from datago import DatagoClient
 zarr = pytest.importorskip("zarr", minversion="3")
 
 
-def client(store, array=None, **options):
+def client(store, array=None, *, image_config=None, image_format="pil", **options):
     if array is not None:
         options["array"] = array
     return DatagoClient(
@@ -15,6 +15,8 @@ def client(store, array=None, **options):
             {
                 "source_type": "zarr",
                 "source_config": {"store": str(store), **options},
+                "image_config": image_config,
+                "image_format": image_format,
                 "limit": 100,
                 "samples_buffer_size": 2,
             }
@@ -177,3 +179,107 @@ def test_multi_store_default_level_and_read_only_channels(tmp_path, manifest, wh
     for key, value in arrays.items():
         assert not value.flags.writeable
         np.testing.assert_array_equal(value, expected[key], strict=True)
+
+
+@pytest.mark.parametrize("encoding", ["png", "jpeg"])
+def test_image_transforms_match_file_source(tmp_path, encoding):
+    from PIL import Image
+
+    # Asymmetric RGBA pixels catch channel-order, crop alignment, and alpha errors.
+    pixels = np.arange(6 * 10 * 4, dtype="uint8").reshape(6, 10, 4)
+    files = tmp_path / "files"
+    files.mkdir()
+    Image.fromarray(pixels).save(files / "image.png")
+    store = tmp_path / "image.zarr"
+    chw = pixels.transpose(2, 0, 1)
+    zarr.create_array(store=str(store), data=chw.copy())
+    settings = {
+        "crop_and_resize": True,
+        "default_image_size": 4,
+        "downsampling_ratio": 2,
+        "min_aspect_ratio": 1.0,
+        "max_aspect_ratio": 1.0,
+        "image_to_rgb8": True,
+        "pre_encode_images": True,
+        "encode_format": encoding,
+        "jpeg_quality": 63,
+    }
+    reference = DatagoClient(
+        json.dumps(
+            {
+                "source_type": "file",
+                "source_config": {"root_path": str(files), "random_sampling": False},
+                "image_config": settings,
+                "limit": 1,
+                "samples_buffer_size": 1,
+            }
+        )
+    ).get_sample(timeout=10)
+    sample = client(store, "/", image_config=settings).get_sample(timeout=10)
+    assert sample.array is None
+    payload = sample.image.get_payload()
+    assert (payload.original_width, payload.original_height) == (10, 6)
+    assert (payload.width, payload.height) == (4, 4)
+    assert payload.is_encoded
+    assert payload.data == reference.image.get_payload().data
+
+
+@pytest.mark.parametrize("layout", ["chw", "hwc"])
+@pytest.mark.parametrize("dtype,channels", [("uint16", 2), ("float32", 3)])
+def test_zarr_image_layout_after_slicing(tmp_path, layout, dtype, channels):
+    pixels = np.arange(4 * 4 * channels, dtype=dtype).reshape(4, 4, channels)
+    frame = pixels if layout == "hwc" else pixels.transpose(2, 0, 1)
+    zarr.create_array(store=str(tmp_path), data=np.stack([frame]))
+    sample = client(
+        tmp_path,
+        "/",
+        whole_array=False,
+        image_layout=layout,
+        image_format="numpy",
+        image_config={
+            "crop_and_resize": True,
+            "default_image_size": 4,
+            "downsampling_ratio": 2,
+            "min_aspect_ratio": 1.0,
+            "max_aspect_ratio": 1.0,
+        },
+    ).get_sample_auto_convert(timeout=10)
+    assert "array" not in sample
+    np.testing.assert_array_equal(sample["image"], pixels, strict=True)
+    assert not sample["image"].flags.writeable
+
+
+@pytest.mark.parametrize(
+    "shape,dtype", [((5, 6, 7), "uint8"), ((3, 5), "int32"), ((0, 5), "uint8")]
+)
+def test_unsupported_image_remains_a_valid_array(tmp_path, shape, dtype):
+    zarr.create_array(store=str(tmp_path), shape=shape, dtype=dtype)
+    sample = client(
+        tmp_path, "/", image_layout="chw", image_config={"crop_and_resize": False}
+    ).get_sample_auto_convert(timeout=10)
+    assert sample["image"] is None
+    assert sample["array"].shape == shape
+    with pytest.raises(ValueError, match="Zarr image"):
+        client(
+            tmp_path,
+            "/",
+            image_config={"crop_and_resize": False, "image_to_rgb8": True},
+        ).start()
+
+
+def test_collection_as_rgb_images_skips_incompatible_stores(tmp_path):
+    gray = np.arange(15, dtype="uint8").reshape(3, 5)
+    for name, pixels in [("bad", gray.astype("int32")), ("good", gray)]:
+        group = zarr.open_group(str(tmp_path / f"{name}.zarr"), mode="w")
+        group.create_array("0", data=pixels)
+    reader = client(
+        tmp_path, image_config={"crop_and_resize": False, "image_to_rgb8": True}
+    )
+    sample = reader.get_sample_auto_convert(timeout=10)
+    assert sample["id"] == "good.zarr/0"
+    assert "array" not in sample
+    assert sample["image"].mode == "RGB"
+    np.testing.assert_array_equal(
+        np.asarray(sample["image"]), np.repeat(gray[..., None], 3, axis=2)
+    )
+    assert reader.get_sample(timeout=10) is None
