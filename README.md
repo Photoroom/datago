@@ -13,8 +13,9 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. The Zarr source **(alpha)** returns a whole local or S3-backed array or each leading-axis slice as a
-read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
+storage. The Zarr source **(alpha)** returns a whole local or S3-backed array or
+each leading-axis slice as a read-only NumPy ndarray by default. It also supports
+[image transforms](#read-zarr-samples-as-images). All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
 ![The selected source feeds a bounded queue. Multiple Rust workers load samples concurrently into a shared buffer. Python releases the GIL while waiting for the next sample.](assets/datago-pipeline.png)
@@ -446,8 +447,39 @@ Set `random_sampling: true` to shuffle each rank's stores (or slices for a singl
 array). An optional integer `seed` repeats the enumeration order across passes.
 Concurrent loads can finish in a different order.
 
-The converted dictionary API
-exposes the same ndarray under `"array"`, independent of `image_format`.
+By default, the converted dictionary exposes the ndarray under `"array"`,
+independent of `image_format`.
+
+#### Read Zarr samples as images
+
+Use the usual `image_config` to crop and resize, convert to RGB8, or encode PNG/JPEG
+in the workers. For example, to read each channel-first image as a 224 × 224 RGB
+NumPy array:
+
+```python
+client = DatagoClient(json.dumps({
+    "source_type": "zarr",
+    "source_config": {"store": "/data/images", "image_layout": "chw"},
+    "image_config": {
+        "crop_and_resize": True, "default_image_size": 224, "downsampling_ratio": 16,
+        "min_aspect_ratio": 1.0, "max_aspect_ratio": 1.0, "image_to_rgb8": True,
+    },
+    "image_format": "numpy", "samples_buffer_size": 2, "limit": 100,
+}))
+image = client.get_sample_auto_convert()["image"]  # (224, 224, 3)
+```
+
+Workers apply transforms after reading the Zarr chunks. Only the transformed
+image enters the sample queue.
+Access it through `sample.image` or the converted dictionary's `"image"` field.
+With all transforms disabled, the reader returns the original `sample.array`.
+Single stores, collections and leading-axis slices use the same rules.
+
+The selected sample can be `(H, W)`, `(C, H, W)` (default), or `(H, W, C)`
+with `image_layout: "hwc"`. In slice mode these shapes apply **after** removing
+the leading sample axis. For `uint8` and `uint16`, 1–4 channels map to grayscale,
+grayscale with alpha, RGB, and RGBA respectively. `float32` supports RGB and RGBA.
+Other dtypes and shapes can be read in the default ndarray mode.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
