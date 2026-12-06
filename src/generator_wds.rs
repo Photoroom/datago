@@ -1,6 +1,6 @@
 use crate::disk_cache::{CacheFile, CachedSourceConfig, DiskCache};
-use crate::http_client::HttpSourceContext;
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
+use crate::source::CachedSourceContext;
 use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::structs::{new_shared_client, BinaryFile, Sample, SharedClient, TarballSample};
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
@@ -522,13 +522,13 @@ pub(crate) struct WebDatasetSource {
     retries: u8,
 }
 
-impl Source<HttpSourceContext<'_>> for WebDatasetSource {
+impl Source<CachedSourceContext<'_>> for WebDatasetSource {
     const NAME: &'static str = "WebDataset";
     type Config = CachedSourceConfig<SourceWebDatasetConfig>;
     /// The files of one sample, already downloaded and untarred.
     type Item = TarballSample;
 
-    fn new(options: Self::Config, context: &HttpSourceContext<'_>) -> Result<Self, String> {
+    fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         check_partition(options.source.rank, options.source.world_size)?;
         // Shard keys are complete URLs. Changing the bearer token starts a fresh cache.
         let cache = options.cache(context.job_cache, Some(&options.source.auth_token))?;
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn item_queue_scales_with_configured_downloads_and_output_buffer() {
-        let context = HttpSourceContext {
+        let context = CachedSourceContext {
             settings: &crate::source::SourceContext {
                 image_transform: Arc::new(None),
                 encoding: ImageEncoding::default(),
