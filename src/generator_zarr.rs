@@ -750,19 +750,22 @@ struct AsyncS3Store {
     permits: Arc<tokio::sync::Semaphore>,
 }
 
+impl AsyncS3Store {
+    async fn run<F, T>(&self, future: F) -> Result<T, StorageError>
+    where
+        F: Future<Output = Result<T, StorageError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.runtime.run(self.permits.clone(), future).await
+    }
+}
+
 #[async_trait::async_trait]
 impl AsyncReadableStorageTraits for AsyncS3Store {
     async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
         let store = self.store.clone();
         let key = key.clone();
-        let permits = self.permits.clone();
-        self.runtime
-            .spawn(async move {
-                let _permit = permits.acquire().await.expect("S3 semaphore closed");
-                store.get(&key).await
-            })
-            .await
-            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))?
+        self.run(async move { store.get(&key).await }).await
     }
 
     async fn get_partial_many<'a>(
@@ -778,12 +781,9 @@ impl AsyncReadableStorageTraits for AsyncS3Store {
         }
         let store = self.store.clone();
         let key = key.clone();
-        let permits = self.permits.clone();
         let ranges: Vec<_> = first.into_iter().chain(ranges).collect();
         let parts = self
-            .runtime
-            .spawn(async move {
-                let _permit = permits.acquire().await.expect("S3 semaphore closed");
+            .run(async move {
                 let results = store
                     .get_partial_many(&key, Box::new(ranges.into_iter()))
                     .await?;
@@ -792,22 +792,14 @@ impl AsyncReadableStorageTraits for AsyncS3Store {
                     None => Ok(None),
                 }
             })
-            .await
-            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))??;
+            .await?;
         Ok(parts.map(|parts| stream::iter(parts).boxed()))
     }
 
     async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
         let store = self.store.clone();
         let key = key.clone();
-        let permits = self.permits.clone();
-        self.runtime
-            .spawn(async move {
-                let _permit = permits.acquire().await.expect("S3 semaphore closed");
-                store.size_key(&key).await
-            })
-            .await
-            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))?
+        self.run(async move { store.size_key(&key).await }).await
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -1082,13 +1074,31 @@ impl ReadableStorageTraits for S3ReadMonitor {
 // One I/O runtime drives S3 requests separately from worker decode/resize threads.
 struct S3Runtime(Option<tokio::runtime::Runtime>);
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl S3Runtime {
-    fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    async fn run<F, T>(
+        &self,
+        permits: Arc<tokio::sync::Semaphore>,
+        future: F,
+    ) -> Result<T, StorageError>
     where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
+        F: Future<Output = Result<T, StorageError>> + Send + 'static,
+        T: Send + 'static,
     {
-        self.0.as_ref().unwrap().spawn(future)
+        let mut handle = AbortOnDrop(self.0.as_ref().unwrap().spawn(async move {
+            let _permit = permits.acquire().await.expect("S3 semaphore closed");
+            future.await
+        }));
+        (&mut handle.0)
+            .await
+            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))?
     }
 }
 
@@ -1390,5 +1400,46 @@ mod tests {
             assert_eq!(array.data.as_slice(), &[i as u8 + 1]);
         }
         assert_eq!(store.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_async_s3_run_aborts_io_task_and_releases_permit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = S3Runtime(Some(rt));
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
+        struct SignalDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SignalDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let mut task = Box::pin(runtime.run(permits.clone(), async move {
+            let _guard = SignalDrop(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<Result<(), StorageError>>().await
+        }));
+        // Drive until the spawned task holds the sole permit and awaits pending().
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        started_rx.await.unwrap();
+        assert!(permits.try_acquire().is_err());
+
+        drop(task);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("spawned S3 task was not aborted on drop")
+            .unwrap();
+        // Wait briefly for the aborted task's permit drop to complete.
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), permits.acquire())
+            .await
+            .expect("semaphore permit was not released after abort")
+            .unwrap();
     }
 }
