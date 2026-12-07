@@ -1,13 +1,17 @@
-//! Read a Zarr array as one sample or one sample per leading-axis index.
+//! Stream whole Zarr arrays or leading-axis slices from one or more stores.
 use crate::disk_cache::{CachedSourceConfig, DiskCache, JobCache};
 use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
-use rand::Rng;
+use futures::{stream, StreamExt};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
-use zarrs::array::{Array, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit};
+use std::path::Path as LocalPath;
+use std::sync::{Arc, Mutex, OnceLock};
+use zarrs::array::{
+    Array, ArrayCreateError, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit,
+};
 use zarrs::array_subset::ArraySubset;
 use zarrs::filesystem::FilesystemStore;
 use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
@@ -17,21 +21,32 @@ use zarrs::storage::storage_adapter::async_to_sync::{
 use zarrs::storage::{
     MaybeBytesIterator, ReadableStorage, ReadableStorageTraits, StorageError, StoreKey,
 };
-use zarrs_object_store::object_store::{aws::AmazonS3Builder, path::Path, prefix::PrefixStore};
+use zarrs_object_store::object_store::{
+    aws::{AmazonS3, AmazonS3Builder},
+    path::Path,
+    prefix::PrefixStore,
+    ObjectStore,
+};
 use zarrs_object_store::AsyncObjectStore;
 
 #[derive(Deserialize)]
 pub(crate) struct Config {
     store: String,
+    #[serde(default = "default_array")]
     array: String,
     #[serde(default = "default_whole_array")]
     whole_array: bool,
     #[serde(default)]
     random_sampling: bool,
+    seed: Option<u64>,
     #[serde(default)]
     rank: usize,
     #[serde(default = "default_world_size")]
     world_size: usize,
+}
+
+fn default_array() -> String {
+    "0".into()
 }
 
 fn default_whole_array() -> bool {
@@ -40,13 +55,42 @@ fn default_whole_array() -> bool {
 
 pub(crate) struct ZarrSource {
     config: Config,
+    reader: Arc<StoreReader>,
+    stores: Stores,
+}
+
+enum Stores {
+    Single(Arc<OpenArray>),
+    Many(Vec<StoreSpec>),
+}
+
+#[derive(Clone)]
+pub(crate) struct StoreSpec {
+    location: String,
+    id: String,
+}
+
+pub(crate) enum Item {
+    WholeStore(StoreSpec),
+    Array(Arc<OpenArray>, Option<u64>),
+}
+
+struct StoreReader {
+    path: String,
+    whole_array: bool,
+    s3: Mutex<S3Pool>,
+    cache: Option<Arc<DiskCache>>,
+}
+
+pub(crate) struct OpenArray {
+    id: String,
     array: Arc<Array<dyn ReadableStorageTraits>>,
     cache: Option<Arc<ChunkCacheDecodedLruSizeLimit>>,
     dtype: String,
     storage_failure: Arc<OnceLock<String>>,
 }
 
-// Per-pass budget for retained decoded chunks, separate from in-flight samples.
+// Per-array budget for retained decoded chunks, separate from in-flight samples.
 const CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn shared_chunk_cache(
@@ -87,33 +131,216 @@ fn shared_chunk_cache(
 impl Source<JobCache> for ZarrSource {
     const NAME: &'static str = "zarr";
     type Config = CachedSourceConfig<Config>;
-    type Item = u64;
+    type Item = Item;
 
     fn new(options: Self::Config, cache: &JobCache) -> Result<Self, String> {
         let config = &options.source;
         check_partition(config.rank, config.world_size)?;
-        let scope = config
-            .store
-            .starts_with("s3://")
-            .then_some(config.store.as_str());
-        let cache = options.cache(cache, scope)?;
+        let mut s3 = S3Pool::default();
+        let remote_store = config.store.starts_with("s3://");
+        let is_manifest = config.store.ends_with(".txt")
+            && (remote_store || !LocalPath::new(&config.store).is_dir());
+        let manifest = is_manifest
+            .then(|| read_manifest(&config.store, &mut s3))
+            .transpose()
+            .map_err(|e| format!("cannot read manifest {}: {e}", config.store))?;
+        let remote = remote_store
+            || manifest
+                .as_ref()
+                .is_some_and(|stores| stores.iter().any(|s| s.location.starts_with("s3://")));
+        let reader = Arc::new(StoreReader {
+            path: format!("/{}", config.array.trim_matches('/')),
+            whole_array: config.whole_array,
+            s3: Mutex::new(s3),
+            cache: options.cache(cache, remote.then_some(&config.store))?,
+        });
         let config = options.source;
-        let path = format!("/{}", config.array.trim_matches('/'));
-        let store = open_store(&config.store, cache)
-            .map_err(|e| format!("cannot open store {}: {e}", config.store))?;
-        let storage_failure = Arc::new(OnceLock::new());
-        let store: ReadableStorage = if config.store.starts_with("s3://") {
-            Arc::new(S3ReadMonitor {
-                store,
-                failure: storage_failure.clone(),
-            })
+        let stores = if let Some(stores) = manifest {
+            stores
         } else {
-            store
+            match reader.open(&config.store, None, config.world_size) {
+                Ok(array) => {
+                    return Ok(Self {
+                        config,
+                        reader,
+                        stores: Stores::Single(array),
+                    })
+                }
+                Err(OpenError::Missing(original)) => {
+                    let stores = reader
+                        .discover(&config.store)
+                        .map_err(|e| format!("cannot list {}: {e}", config.store))?;
+                    if stores.is_empty() {
+                        return Err(original);
+                    }
+                    stores
+                }
+                Err(OpenError::Invalid(e) | OpenError::Fatal(e)) => return Err(e),
+            }
         };
-        let array = Array::open(store, &path)
-            .map_err(|e| format!("cannot open {path} in {}: {e}", config.store))?;
-        if !config.whole_array && array.shape().is_empty() {
-            return Err("array needs a leading sample axis".into());
+        let mut stores: Vec<_> = stores
+            .into_iter()
+            .skip(config.rank)
+            .step_by(config.world_size)
+            .collect();
+        if config.random_sampling {
+            stores.shuffle(&mut config.rng());
+        }
+        Ok(Self {
+            reader,
+            stores: Stores::Many(stores),
+            config,
+        })
+    }
+
+    async fn enumerate(&self, items: kanal::Sender<Item>) -> Result<(), String> {
+        let items = items.to_async();
+        match &self.stores {
+            Stores::Single(array) => {
+                let count = if self.config.whole_array {
+                    1
+                } else {
+                    array.array.shape()[0]
+                };
+                for index in self.config.indices(count) {
+                    let index = (!self.config.whole_array).then_some(index);
+                    if items.send(Item::Array(array.clone(), index)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Stores::Many(stores) if self.config.whole_array => {
+                for store in stores {
+                    if items.send(Item::WholeStore(store.clone())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Stores::Many(stores) => {
+                // Open metadata concurrently, in enumeration order. Only queued/in-flight
+                // slices retain the array and its decoded chunk cache.
+                let mut opens = stream::iter(stores.iter().cloned())
+                    .map(|store| {
+                        let reader = self.reader.clone();
+                        tokio::task::spawn_blocking(move || reader.open_child(&store))
+                    })
+                    .buffered(self.max_tasks().max(1));
+                while let Some(open) = opens.next().await {
+                    let array = match open.map_err(|e| e.to_string())? {
+                        Ok(array) => array,
+                        Err(LoadError::Skip) => continue,
+                        Err(LoadError::Fatal(e)) => return Err(e),
+                    };
+                    for index in 0..array.array.shape()[0] {
+                        if items
+                            .send(Item::Array(array.clone(), Some(index)))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn load(&self, item: Item) -> Result<Sample, LoadError> {
+        let reader = self.reader.clone();
+        tokio::task::spawn_blocking(move || match item {
+            Item::WholeStore(store) => reader.open_child(&store)?.read(None),
+            Item::Array(array, index) => array.read(index),
+        })
+        .await
+        .map_err(|e| LoadError::Fatal(format!("Zarr load failed: {e}")))?
+    }
+}
+
+impl Config {
+    fn rng(&self) -> StdRng {
+        self.seed
+            .map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64)
+    }
+
+    fn indices(&self, count: u64) -> impl Iterator<Item = u64> {
+        let stride = self.world_size as u64;
+        let mut rng = self.random_sampling.then(|| self.rng());
+        let mut swaps = HashMap::new();
+        (self.rank as u64..count)
+            .step_by(self.world_size)
+            .map(move |index| {
+                let Some(rng) = rng.as_mut() else {
+                    return index;
+                };
+                // Lazy Fisher-Yates only stores swaps for indices visited so far.
+                let pick = index + rng.random_range(0..=(count - 1 - index) / stride) * stride;
+                let current = swaps.remove(&index).unwrap_or(index);
+                if pick == index {
+                    current
+                } else {
+                    swaps.insert(pick, current).unwrap_or(pick)
+                }
+            })
+    }
+}
+
+enum OpenError {
+    Missing(String),
+    Invalid(String),
+    Fatal(String),
+}
+
+type StoreError = Box<dyn std::error::Error + Send + Sync>;
+
+impl StoreReader {
+    fn open_child(&self, spec: &StoreSpec) -> Result<Arc<OpenArray>, LoadError> {
+        self.open(&spec.location, Some(&spec.id), 1)
+            .map_err(|error| match error {
+                OpenError::Fatal(e) => LoadError::Fatal(e),
+                OpenError::Missing(e) | OpenError::Invalid(e) => {
+                    log::warn!("skipping Zarr store {}: {e}", spec.location);
+                    LoadError::Skip
+                }
+            })
+    }
+
+    fn open(
+        &self,
+        location: &str,
+        store_id: Option<&str>,
+        stride: usize,
+    ) -> Result<Arc<OpenArray>, OpenError> {
+        let failure = Arc::new(OnceLock::new());
+        let store = self.storage(location, failure.clone())?;
+        let array = Array::open(store.clone(), &self.path).map_err(|error| {
+            let message = format!("cannot open {} in {location}: {error}", self.path);
+            if let Some(e) = failure.get() {
+                return OpenError::Fatal(if store_id.is_none() {
+                    message
+                } else {
+                    e.clone()
+                });
+            }
+            // A v3 group and array both have zarr.json. A group at the requested
+            // path can also be a directory containing child stores.
+            if matches!(error, ArrayCreateError::MissingMetadata)
+                || (store_id.is_none()
+                    && matches!(
+                        error,
+                        ArrayCreateError::StorageError(StorageError::InvalidMetadata(..))
+                    )
+                    && zarrs::group::Group::open(store, &self.path).is_ok())
+            {
+                OpenError::Missing(message)
+            } else {
+                OpenError::Invalid(message)
+            }
+        })?;
+        if !self.whole_array && array.shape().is_empty() {
+            return Err(OpenError::Invalid(
+                "array needs a leading sample axis".into(),
+            ));
         }
         let dtype = array.data_type().name();
         if !matches!(
@@ -131,93 +358,147 @@ impl Source<JobCache> for ZarrSource {
                 | "float64"
                 | "bool"
         ) {
-            return Err(format!("unsupported array dtype {dtype}"));
+            return Err(OpenError::Invalid(format!(
+                "unsupported array dtype {dtype}"
+            )));
         }
         let array = Arc::new(array);
-        let cache = if config.whole_array {
-            None
-        } else {
-            shared_chunk_cache(&array, config.world_size)
+        let id = match store_id {
+            Some(store) if self.path == "/" => store.into(),
+            Some(store) => format!("{store}{}", self.path),
+            None if self.whole_array => self.path.clone(),
+            None => self.path.trim_start_matches('/').into(),
         };
-        Ok(Self {
-            cache,
-            config,
-            array,
+        Ok(Arc::new(OpenArray {
+            id,
+            cache: if self.whole_array {
+                None
+            } else {
+                shared_chunk_cache(&array, stride)
+            },
             dtype,
-            storage_failure,
-        })
+            array,
+            storage_failure: failure,
+        }))
     }
 
-    async fn enumerate(&self, items: kanal::Sender<u64>) -> Result<(), String> {
-        let count = if self.config.whole_array {
-            1
-        } else {
-            self.array.shape()[0]
-        };
-        let stride = self.config.world_size as u64;
-        let mut swaps = HashMap::new();
-        for mut index in (self.config.rank as u64..count).step_by(self.config.world_size) {
-            if self.config.random_sampling {
-                // Lazy Fisher-Yates on this rank's indices. A limited pass only stores
-                // the swaps it needs, even for arrays with billions of slices.
-                let offset = rand::rng().random_range(0..=(count - 1 - index) / stride);
-                let current = swaps.remove(&index).unwrap_or(index);
-                index = if offset == 0 {
-                    current
-                } else {
-                    let pick = index + offset * stride;
-                    swaps.insert(pick, current).unwrap_or(pick)
-                };
+    fn storage(
+        &self,
+        location: &str,
+        failure: Arc<OnceLock<String>>,
+    ) -> Result<ReadableStorage, OpenError> {
+        if !location.starts_with("s3://") {
+            let store = FilesystemStore::new(location)
+                .map_err(|e| OpenError::Invalid(format!("cannot open store {location}: {e}")))?;
+            return Ok(Arc::new(store));
+        }
+        let (name, prefix) = s3_location(location)
+            .map_err(|e| OpenError::Invalid(format!("invalid S3 store {location}: {e}")))?;
+        let bucket =
+            self.s3.lock().unwrap().bucket(&name).map_err(|e| {
+                OpenError::Fatal(format!("cannot initialize S3 for {location}: {e}"))
+            })?;
+        let client: Arc<dyn ObjectStore> = bucket.client.clone();
+        let store = AsyncObjectStore::new(PrefixStore::new(client, prefix));
+        let mut store: ReadableStorage =
+            Arc::new(AsyncToSyncStorageAdapter::new(Arc::new(store), bucket));
+        if let Some(cache) = &self.cache {
+            store = Arc::new(CachedStore {
+                store,
+                cache: cache.clone(),
+                namespace: location.trim_end_matches('/').into(),
+            });
+        }
+        Ok(Arc::new(S3ReadMonitor {
+            store,
+            failure,
+            context: format!("S3 read failed for array {} in {location}", self.path),
+        }))
+    }
+
+    fn discover(&self, location: &str) -> Result<Vec<StoreSpec>, StoreError> {
+        let mut stores = Vec::new();
+        if location.starts_with("s3://") {
+            let (name, prefix) = s3_location(location)?;
+            let bucket = self.s3.lock().unwrap().bucket(&name)?;
+            let listing = match bucket.block_on(bucket.client.list_with_delimiter(Some(&prefix))) {
+                Ok(listing) => listing,
+                Err(zarrs_object_store::object_store::Error::NotFound { .. }) => return Ok(stores),
+                Err(e) => return Err(e.into()),
+            };
+            for child in listing.common_prefixes {
+                if let Some(name) = child.filename().filter(|s| s.ends_with(".zarr")) {
+                    let mut uri = url::Url::parse(location)?;
+                    uri.path_segments_mut()
+                        .map_err(|_| "invalid S3 prefix")?
+                        .pop_if_empty()
+                        .push(name);
+                    stores.push(StoreSpec {
+                        location: uri.into(),
+                        id: name.into(),
+                    });
+                }
             }
-            if items.as_async().send(index).await.is_err() {
-                break;
+        } else {
+            let entries = match std::fs::read_dir(location) {
+                Ok(entries) => entries,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(stores)
+                }
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if let Some(name) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|name| name.ends_with(".zarr") && path.is_dir())
+                {
+                    stores.push(StoreSpec {
+                        location: path.to_string_lossy().into_owned(),
+                        id: name.into(),
+                    });
+                }
             }
         }
-        Ok(())
+        stores.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(stores)
     }
+}
 
-    async fn load(&self, index: u64) -> Result<Sample, LoadError> {
-        let array = self.array.clone();
-        let cache = self.cache.clone();
-        let path = self.config.array.trim_matches('/');
-        let (id, shape, subset) = if self.config.whole_array {
-            (format!("/{path}"), array.shape(), array.subset_all())
-        } else {
+impl OpenArray {
+    fn read(&self, index: Option<u64>) -> Result<Sample, LoadError> {
+        let array = &self.array;
+        let (id, shape, subset) = if let Some(index) = index {
             let mut ranges: Vec<_> = array.shape().iter().map(|&len| 0..len).collect();
             ranges[0] = index..index + 1;
             (
-                format!("{path}/{index}"),
+                format!("{}/{index}", self.id),
                 &array.shape()[1..],
                 ArraySubset::new_with_ranges(&ranges),
             )
+        } else {
+            (self.id.clone(), array.shape(), array.subset_all())
         };
-        let shape = shape.to_vec();
-        let data = tokio::task::spawn_blocking(move || {
+        let result = (|| {
             if subset.is_empty() {
                 return Ok(Vec::new());
             }
-            let bytes = match cache {
+            let bytes = match &self.cache {
                 Some(cache) => {
                     Arc::unwrap_or_clone(cache.retrieve_array_subset(&subset, &Default::default())?)
                 }
                 None => array.retrieve_array_subset(&subset)?,
             };
             Ok::<_, zarrs::array::ArrayError>(bytes.into_fixed()?.into_owned())
-        })
-        .await;
-        let result = match data {
-            Ok(result) => result,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(e) => {
-                log::warn!("Zarr read {id} cancelled: {e}");
-                return Err(LoadError::Skip);
-            }
-        };
+        })();
         if let Some(failure) = self.storage_failure.get() {
-            return Err(LoadError::Fatal(format!(
-                "S3 read failed for array /{path} in {}: {failure}",
-                self.config.store
-            )));
+            return Err(LoadError::Fatal(failure.clone()));
         }
         let bytes = result.map_err(|error| {
             log::warn!("skipping Zarr sample {id}: {error}");
@@ -225,10 +506,10 @@ impl Source<JobCache> for ZarrSource {
         })?;
         Ok(Sample {
             id,
-            source: Self::NAME.into(),
+            source: ZarrSource::NAME.into(),
             array: Some(ArrayPayload {
                 data: Arc::new(bytes),
-                shape,
+                shape: shape.to_vec(),
                 dtype: self.dtype.clone(),
             }),
             image: PythonImagePayload::new(ImagePayload::default()),
@@ -243,34 +524,82 @@ impl Source<JobCache> for ZarrSource {
     }
 }
 
-fn open_store(
-    location: &str,
-    cache: Option<Arc<DiskCache>>,
-) -> Result<ReadableStorage, Box<dyn std::error::Error>> {
-    if !location.starts_with("s3://") {
-        return Ok(Arc::new(FilesystemStore::new(location)?));
-    }
+#[derive(Default)]
+struct S3Pool {
+    runtime: Option<Arc<S3Runtime>>,
+    clients: HashMap<String, Arc<AmazonS3>>,
+}
+
+struct S3Bucket {
+    client: Arc<AmazonS3>,
+    runtime: Arc<S3Runtime>,
+}
+
+fn s3_location(location: &str) -> Result<(String, Path), StoreError> {
     let url = url::Url::parse(location)?;
-    let bucket = AmazonS3Builder::from_env()
-        .with_bucket_name(url.host_str().ok_or("S3 URI needs a bucket name")?)
-        .build()?;
-    let prefix = Path::from_url_path(url.path())?;
-    let store = AsyncObjectStore::new(PrefixStore::new(bucket, prefix));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?;
-    let store: ReadableStorage = Arc::new(AsyncToSyncStorageAdapter::new(
-        Arc::new(store),
-        S3Runtime(Some(runtime)),
-    ));
-    if let Some(cache) = cache {
-        return Ok(Arc::new(CachedStore { store, cache }));
+    let name = url.host_str().ok_or("S3 URI needs a bucket name")?;
+    Ok((name.into(), Path::from_url_path(url.path())?))
+}
+
+impl S3Pool {
+    fn bucket(&mut self, name: &str) -> Result<S3Bucket, StoreError> {
+        let client = match self.clients.entry(name.into()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Arc::new(
+                AmazonS3Builder::from_env().with_bucket_name(name).build()?,
+            )),
+        };
+        if self.runtime.is_none() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            self.runtime = Some(Arc::new(S3Runtime(Some(runtime))));
+        }
+        Ok(S3Bucket {
+            client: client.clone(),
+            runtime: self.runtime.as_ref().unwrap().clone(),
+        })
     }
-    Ok(store)
+}
+
+fn read_manifest(location: &str, s3: &mut S3Pool) -> Result<Vec<StoreSpec>, StoreError> {
+    let remote = location
+        .starts_with("s3://")
+        .then(|| url::Url::parse(location))
+        .transpose()?;
+    let bytes = if remote.is_some() {
+        let (name, path) = s3_location(location)?;
+        let bucket = s3.bucket(&name)?;
+        bucket.block_on(async { bucket.client.get(&path).await?.bytes().await })?
+    } else {
+        std::fs::read(location)?.into()
+    };
+    let parent = LocalPath::new(location)
+        .parent()
+        .unwrap_or(LocalPath::new(""));
+    std::str::from_utf8(&bytes)?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|line| {
+            let location = if line.starts_with("s3://") || LocalPath::new(line).is_absolute() {
+                line.into()
+            } else if let Some(base) = &remote {
+                base.join(&format!("./{line}"))?.into()
+            } else {
+                parent.join(line).to_string_lossy().into_owned()
+            };
+            Ok(StoreSpec {
+                location,
+                id: line.trim_end_matches('/').into(),
+            })
+        })
+        .collect()
 }
 
 struct CachedStore {
+    namespace: String,
     store: ReadableStorage,
     cache: Arc<DiskCache>,
 }
@@ -288,12 +617,13 @@ impl ReadableStorageTraits for CachedStore {
                 .store
                 .get_partial_many(key, Box::new(first.into_iter().chain(ranges)));
         }
-        let bytes = match self.cache.get(key.as_str()) {
+        let cache_key = format!("{}/{}", self.namespace, key.as_str());
+        let bytes = match self.cache.get(&cache_key) {
             Some(bytes) => Some(bytes),
             None => self
                 .store
                 .get(key)?
-                .inspect(|bytes| self.cache.insert(key.as_str(), bytes.clone())),
+                .inspect(|bytes| self.cache.insert(&cache_key, bytes.clone())),
         };
         Ok(bytes.map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _))
     }
@@ -310,13 +640,15 @@ impl ReadableStorageTraits for CachedStore {
 // Record errors at the store boundary: codecs and the shared chunk cache can
 // wrap storage failures and decode failures in the same ArrayError variant.
 struct S3ReadMonitor {
+    context: String,
     store: ReadableStorage,
     failure: Arc<OnceLock<String>>,
 }
 
 impl S3ReadMonitor {
     fn record(&self, error: &StorageError) {
-        self.failure.get_or_init(|| error.to_string());
+        self.failure
+            .get_or_init(|| format!("{}: {error}", self.context));
     }
 }
 
@@ -343,12 +675,12 @@ impl ReadableStorageTraits for S3ReadMonitor {
     }
 }
 
-// A single I/O thread drives S3 requests from the synchronous Zarr decoder.
+// One I/O runtime drives requests from all synchronous Zarr decoders in a pass.
 struct S3Runtime(Option<tokio::runtime::Runtime>);
 
-impl AsyncToSyncBlockOn for S3Runtime {
+impl AsyncToSyncBlockOn for S3Bucket {
     fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let _guard = self.0.as_ref().unwrap().enter();
+        let _guard = self.runtime.0.as_ref().unwrap().enter();
         futures::executor::block_on(future)
     }
 }
@@ -367,6 +699,181 @@ mod tests {
     use zarrs::storage::{
         storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter, store::MemoryStore,
     };
+
+    fn write_image(store: &LocalPath, array: &str, value: u8) {
+        let store = Arc::new(FilesystemStore::new(store).unwrap());
+        let array = ArrayBuilder::new(vec![2, 2, 3], vec![2, 2, 3], DataType::UInt8, 0u8)
+            .build(store, array)
+            .unwrap();
+        array.store_metadata().unwrap();
+        let values: Vec<_> = (value..value + 12).collect();
+        array.store_chunk_elements(&[0, 0, 0], &values).unwrap();
+    }
+
+    // Load in enumeration order so assertions on partitioning and shuffling
+    // are independent of worker completion order.
+    async fn samples(config: serde_json::Value) -> Vec<Sample> {
+        let source = ZarrSource::new(
+            serde_json::from_value(config).unwrap(),
+            &JobCache::default(),
+        )
+        .unwrap();
+        let (tx, rx) = kanal::unbounded();
+        source.enumerate(tx).await.unwrap();
+        let mut samples = Vec::new();
+        while let Ok(item) = rx.recv() {
+            match source.load(item).await {
+                Ok(sample) => samples.push(sample),
+                Err(LoadError::Skip) => (),
+                Err(LoadError::Fatal(e)) => panic!("{e}"),
+            }
+        }
+        samples
+    }
+
+    #[tokio::test]
+    async fn directory_partitions_stores_before_seeded_shuffle_and_reads_all_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in (0..12).rev() {
+            write_image(&dir.path().join(format!("{n:02}.ome.zarr")), "/0", n * 12);
+        }
+        write_image(&dir.path().join("other/sub.zarr"), "/0", 200);
+        std::fs::write(dir.path().join("file.zarr"), []).unwrap();
+        for whole in [true, false] {
+            for rank in 0..2 {
+                let mut config =
+                    serde_json::json!({"store": dir.path(), "rank": rank, "world_size": 2});
+                if !whole {
+                    config["whole_array"] = false.into();
+                }
+                let mut expected = Vec::new();
+                for n in (rank..12).step_by(2) {
+                    let store = format!("{n:02}.ome.zarr/0");
+                    if whole {
+                        expected.push((
+                            store,
+                            vec![2, 2, 3],
+                            (n * 12..n * 12 + 12).collect::<Vec<u8>>(),
+                        ));
+                    } else {
+                        for c in 0..2 {
+                            let start = n * 12 + 6 * c;
+                            expected.push((
+                                format!("{store}/{c}"),
+                                vec![2, 3],
+                                (start..start + 6).collect(),
+                            ));
+                        }
+                    }
+                }
+                let loaded: Vec<_> = samples(config.clone())
+                    .await
+                    .into_iter()
+                    .map(|s| {
+                        let a = s.array.unwrap();
+                        (s.id, a.shape, a.data.to_vec())
+                    })
+                    .collect();
+                assert_eq!(loaded, expected);
+                config["random_sampling"] = true.into();
+                let mut orders = Vec::new();
+                for seed in [7, 7, 12] {
+                    config["seed"] = seed.into();
+                    let ids: Vec<_> = samples(config.clone())
+                        .await
+                        .into_iter()
+                        .map(|s| s.id)
+                        .collect();
+                    let mut sorted = ids.clone();
+                    sorted.sort();
+                    assert_eq!(
+                        sorted,
+                        expected
+                            .iter()
+                            .map(|(id, _, _)| id.clone())
+                            .collect::<Vec<_>>()
+                    );
+                    orders.push(ids);
+                }
+                assert_eq!(orders[0], orders[1]);
+                assert_ne!(orders[0], orders[2]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_manifest_resolves_relative_entries_and_skips_unreadable_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("b/image.zarr");
+        write_image(&absolute, "/", 20);
+        write_image(&dir.path().join("a/image.zarr"), "/", 0);
+        let broken = dir.path().join("broken.zarr");
+        write_image(&broken, "/", 30);
+        std::fs::write(broken.join("c/0/0/0"), [0]).unwrap();
+        let manifest = dir.path().join("stores.txt");
+        std::fs::write(
+            &manifest,
+            format!(
+                "  a/image.zarr/  \nmissing.zarr\n\n{}\r\nbroken.zarr",
+                absolute.display()
+            ),
+        )
+        .unwrap();
+        let config = serde_json::json!({"store": manifest, "array": "/"});
+        let loaded = samples(config).await;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "a/image.zarr");
+        assert_eq!(loaded[1].id, absolute.to_str().unwrap());
+        assert_eq!(loaded[1].array.as_ref().unwrap().data[0], 20);
+    }
+
+    #[tokio::test]
+    async fn direct_array_takes_precedence_and_missing_array_preserves_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({"store": dir.path()});
+        let err = ZarrSource::new(
+            serde_json::from_value(config.clone()).unwrap(),
+            &JobCache::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            err,
+            format!(
+                "cannot open /0 in {}: array metadata is missing",
+                dir.path().display()
+            )
+        );
+        write_image(dir.path(), "/0", 0);
+        write_image(&dir.path().join("child.zarr"), "/0", 10);
+        let loaded = samples(config).await;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "/0");
+    }
+
+    #[tokio::test]
+    async fn txt_directory_is_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("image.txt");
+        write_image(&store, "/0", 10);
+        let loaded = samples(serde_json::json!({"store": store})).await;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "/0");
+        assert_eq!(loaded[0].array.as_ref().unwrap().data[0], 10);
+    }
+
+    #[tokio::test]
+    async fn v3_group_can_contain_child_stores_with_root_arrays() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = zarrs::group::GroupBuilder::new()
+            .build(Arc::new(FilesystemStore::new(dir.path()).unwrap()), "/")
+            .unwrap();
+        group.store_metadata().unwrap();
+        write_image(&dir.path().join("child.zarr"), "/", 10);
+        let loaded = samples(serde_json::json!({"store": dir.path(), "array": "/"})).await;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "child.zarr");
+    }
 
     #[test]
     fn slice_cache_budget_counts_every_intersecting_chunk() {
@@ -402,6 +909,7 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = CachedStore {
+            namespace: "example".into(),
             store: remote.clone(),
             cache: crate::disk_cache::JobCache::default()
                 .open("fixture", dir.path(), 1024)
@@ -417,7 +925,7 @@ mod tests {
         assert_eq!(bytes[0].as_ref(), [3, 4]);
         assert_eq!(bytes[1].as_ref(), [99]);
         assert_eq!(remote.bytes_read(), 3);
-        assert!(store.cache.get(key.as_str()).is_none());
+        assert!(store.cache.get("example/shard").is_none());
     }
 
     #[tokio::test]
@@ -435,22 +943,19 @@ mod tests {
 
         let backend: Arc<dyn ReadableStorageTraits> = store.clone();
         let array = Arc::new(Array::open(backend, "/").unwrap());
-        let source = ZarrSource {
-            config: Config {
-                store: String::new(),
-                array: "/".into(),
-                whole_array: false,
-                random_sampling: false,
-                rank: 0,
-                world_size: 1,
-            },
+        let open = Arc::new(OpenArray {
+            id: String::new(),
             cache: shared_chunk_cache(&array, 1),
             array,
             dtype: "uint8".into(),
             storage_failure: Default::default(),
-        };
+        });
         store.reset();
-        let samples = futures::future::join_all((0..8).map(|i| source.load(i))).await;
+        let samples = futures::future::join_all((0..8).map(|i| {
+            let open = open.clone();
+            tokio::task::spawn_blocking(move || open.read(Some(i)).unwrap())
+        }))
+        .await;
         for (i, sample) in samples.into_iter().enumerate() {
             assert_eq!(
                 sample.unwrap().array.unwrap().data.as_slice(),
