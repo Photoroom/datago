@@ -18,7 +18,8 @@ bytes = "1"
 blocking = "1.6"
 lru = "0.16"
 tempfile = "3.13.0"
-zarrs = "0.22.10"
+async-trait = "0.1"
+zarrs = { version = "0.22.10", features = ["async"] }
 zarrs_object_store = { version = "0.5", features = ["aws"] }
 image = { version = "0.25.9", features = ["png", "jpeg", "webp", "default-formats"] }
 reqwest = { version = "0.12.15", features = ["blocking", "stream"] }
