@@ -33,7 +33,8 @@ def test_wds_basic_functionality():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,  # Reduced for testing
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -94,7 +95,8 @@ def test_wds_image_properties():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -141,12 +143,14 @@ def test_wds_with_image_processing():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
         "image_config": {
             "crop_and_resize": True,
+            "image_to_rgb8": True,
             "default_image_size": 256,
             "downsampling_ratio": 16,
             "min_aspect_ratio": 0.5,
@@ -158,23 +162,10 @@ def test_wds_with_image_processing():
 
     dataset = DatagoIterDataset(client_config, return_python_types=True)
 
-    for sample in dataset:
-        if "image" in sample and sample["image"] is not None:
-            image = sample["image"]
-
-            if isinstance(image, Image.Image):
-                # With crop_and_resize=True, images should be processed
-                width, height = image.size
-                assert width > 0 and height > 0, (
-                    "Processed image should have valid dimensions"
-                )
-
-                # The processed image should be in RGB mode
-                assert image.mode == "RGB", (
-                    f"Processed image should be RGB, got {image.mode}"
-                )
-
-                break  # Just test one image
+    image = next(iter(dataset))["image"]
+    assert isinstance(image, Image.Image)
+    assert image.width > 0 and image.height > 0
+    assert image.mode == "RGB"
 
 
 def test_wds_attributes_structure():
@@ -187,7 +178,8 @@ def test_wds_attributes_structure():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },
@@ -227,7 +219,8 @@ def test_wds_sample_consistency():
         "source_type": "webdataset",
         "source_config": {
             "url": bucket_config["url"],
-            "shuffle": True,
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": 4,
             "auth_token": os.environ.get("HF_TOKEN", default=""),
         },

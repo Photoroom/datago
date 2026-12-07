@@ -81,6 +81,8 @@ def main(
         "source_type": "webdataset",
         "source_config": {
             "url": URLS[dataset],
+            "random_sampling": True,
+            "seed": 42,
             "concurrent_downloads": num_downloads,
             "auth_token": os.environ.get("HF_TOKEN", ""),
         },

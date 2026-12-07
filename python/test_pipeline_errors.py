@@ -442,3 +442,86 @@ def test_shard_listing_distinguishes_empty_from_invalid(body, failed):
                 assert client.get_sample(timeout=3) is None
         finally:
             client.stop()
+
+
+def test_db_seed_replays_shuffle_across_pages(monkeypatch):
+    monkeypatch.setenv("DATAGO_MAX_TASKS", "1")
+    pages = [[str(i) for i in range(start, start + 12)] for start in (0, 12)]
+
+    def respond(path):
+        if path.startswith("/images/?"):
+            ids, following = pages[0], url + "/second"
+        elif path == "/second":
+            ids, following = pages[1], None
+        else:
+            return 404, b"unexpected endpoint"
+        rows = [{"id": i, "source": "mock", "attributes": {}} for i in ids]
+        return 200, json.dumps({"results": rows, "next": following}).encode()
+
+    def read(seed, random_sampling=True):
+        client = db_client(
+            monkeypatch,
+            url,
+            limit=24,
+            source_config={
+                "sources": "mock",
+                "page_size": 12,
+                "random_sampling": random_sampling,
+                "seed": seed,
+            },
+        )
+        try:
+            return [
+                sample.id for sample in iter(lambda: client.get_sample(timeout=5), None)
+            ]
+        finally:
+            client.stop()
+
+    with serve(respond) as url:
+        first = read(0)
+        assert first == read(0)
+        assert first != read(42)
+        assert read(42, random_sampling=False) == pages[0] + pages[1]
+        assert set(first[:12]) == set(pages[0])
+        assert set(first[12:]) == set(pages[1])
+
+
+def test_webdataset_seed_replays_shard_launch_order(monkeypatch):
+    monkeypatch.setenv("DATAGO_MAX_RETRIES", "1")
+    requested = []
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w"):
+        pass
+
+    def respond(path):
+        requested.append(path)
+        return 200, archive.getvalue()
+
+    def read(seed):
+        requested.clear()
+        client = DatagoClient(
+            json.dumps(
+                {
+                    "source_type": "webdataset",
+                    "source_config": {
+                        "url": url + "/{00..11}.tar",
+                        "random_sampling": True,
+                        "seed": seed,
+                        "concurrent_downloads": 1,
+                    },
+                    "samples_buffer_size": 2,
+                    "limit": 1,
+                }
+            )
+        )
+        try:
+            assert client.get_sample(timeout=10) is None
+            return list(requested)
+        finally:
+            client.stop()
+
+    with serve(respond) as url:
+        first = read(0)
+        assert first == read(0)
+        assert first != read(42)
+        assert sorted(first) == [f"/{i:02}.tar" for i in range(12)]

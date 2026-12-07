@@ -35,6 +35,7 @@ pub struct SourceWebDatasetConfig {
 
     #[serde(default)]
     pub random_sampling: bool,
+    pub seed: Option<u64>,
 
     #[serde(default)]
     pub concurrent_downloads: usize,
@@ -427,7 +428,7 @@ async fn tasks_from_shards(
         Ok(mut task_list) => {
             // Shuffle the items if needed
             if config.random_sampling {
-                task_list.shuffle(&mut rand::rng());
+                task_list.shuffle(&mut crate::source::sampling_rng(config.seed));
             }
 
             // Now submit all the tasks, making sure that not too many of them are in flight
@@ -906,6 +907,7 @@ mod tests {
                 url: format!("{}/listing", server.uri()),
                 reference_image_type: "jpg".into(),
                 random_sampling,
+                seed: None,
                 concurrent_downloads: 2,
                 rank: 0,
                 world_size: 1,
@@ -1047,6 +1049,7 @@ mod tests {
             url: format!("{}/listing", server.uri()),
             reference_image_type: "jpg".into(),
             random_sampling: false,
+            seed: None,
             concurrent_downloads: 1,
             rank: 0,
             world_size: 1,
