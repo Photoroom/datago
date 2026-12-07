@@ -9,9 +9,6 @@ class DatagoIterDataset:
         self.client = DatagoClient(json.dumps(datago_config))
         self.return_python_types = return_python_types
         self.len = datago_config.get("limit", 1e9)
-        print(self.len)
-
-        print(datago_config)
         self.count = 0
         self.get_sample_proxy = (
             self.client.get_sample_auto_convert  # datago will return native python types, like numpy or PIL

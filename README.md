@@ -461,7 +461,8 @@ only for the benchmark invocation.
 ```bash
 for chunk_samples in 1 8; do
   uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
-    python/benchmark_zarr.py --workers 8 --repeats 5 --chunk-samples "$chunk_samples"
+    --with typer --with tqdm python/benchmark_zarr.py --num-workers 8 --repeats 5 \
+    --chunk-samples "$chunk_samples"
 done
 ```
 
@@ -469,9 +470,10 @@ The script generates a temporary, seeded 64 MiB Zarr v3 array and streams 512
 sequential `uint16` slices per reader. The commands above compare one and eight
 samples per compressed chunk. Each reader first checks every slice against
 the generated values. Timed passes use a warm filesystem cache, reopen the
-array, and rotate reader order. The table gives median elapsed time, samples/s
-and decoded MiB/s over `--repeats` passes. `--workers` limits concurrent sample
-requests; each library uses its defaults for internal codec and I/O threads.
+array, and rotate reader order. Results use the median pass over `--repeats`.
+`--num-workers` limits concurrent sample requests; each library uses its
+defaults for internal codec and I/O threads. Add `--with matplotlib` to use
+`--plot` (see [Python benchmarks](#python-benchmarks)).
 
 For local Zarr reads, start with one in-flight load per **physical CPU core**
 available to the process. On an 8-core CPU with 16 hardware threads, try
@@ -655,12 +657,25 @@ As usual, benchmarks are a tricky game, and you shouldn't read too much into the
 
 In general, Datago will be impactful if you want to load a lot of images very fast, but if you consume them as you go at a more leisury pace then it's not really needed. The more CPU work there is with the images and the higher quality they are, the more Datago will shine.
 
-## Filesystem throughput: Python
+## Python benchmarks
 
-The Python filesystem benchmark reports FPS, MP/s, MB/s, time to first sample,
-and post-start FPS for Datago and optionally Torch. Its returned results and sweep
-JSON include `pixels` and `megapixels_per_second`. Pixels count output spatial
-positions (`width * height`), independent of channel count or bit depth.
+There is one script per front end in [python](./python/), each comparing Datago
+with a common alternative: `benchmark_filesystem.py` (Torch `ImageFolder`),
+`benchmark_webdataset.py` (the webdataset library), `benchmark_zarr.py`
+(TensorStore and Zarr-Python) and `benchmark_db.py` (Datago only). They share
+`benchmark_utils.py` and accept the same options:
+
+- `--limit` samples per loader and `--num-workers`, which sets both Datago's
+  in-flight tasks (`DATAGO_MAX_TASKS`) and the alternative's workers;
+- `--sweep` to run every power of two up to the CPU count instead;
+- `--output` (a path prefix) for the JSON results, and `--plot` to also save
+  `<output>.png`, drawing `--plot-metric` (`fps` by default) per worker count.
+
+Every run reports FPS, FPS after the first sample, time to the first sample,
+MP/s and MB/s. Pixels count output spatial positions (`width * height`),
+independent of channel count or bit depth.
+
+## Filesystem throughput: Python
 
 Compare NumPy and PIL output with the native Rust filesystem benchmark
 (`examples/benchmark_filesystem.rs`) to assess Python conversion overhead:
@@ -697,7 +712,7 @@ The following benchmarks are using ImageNet 1k, which is very low resolution and
 
 One liner to repro locally (rebuilding the package):
 ```bash
-DATAGO_TEST_FILESYSTEM=$PATH_TO_YOUR_TEST_DATA uv run --reinstall-package datago --python 3.14 --group dev python/benchmark_filesystem.py --sweep --limit 5000
+DATAGO_TEST_FILESYSTEM=$PATH_TO_YOUR_TEST_DATA uv run --reinstall-package datago --python 3.14 --group dev python/benchmark_filesystem.py --sweep --limit 5000 --plot
 ```
 The EPYC plot starts Torch workers with the `fork` method. Python 3.14 defaults to
 `forkserver`, which re-imports Torch in every worker and adds seconds of startup.

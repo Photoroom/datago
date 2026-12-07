@@ -1,9 +1,7 @@
 """Warm local Zarr v3 reads, one NumPy array per leading-axis index."""
 
-import argparse
 import asyncio
 import json
-import os
 import statistics
 import tempfile
 import time
@@ -12,7 +10,21 @@ from pathlib import Path
 
 import numpy as np
 import tensorstore as ts
+import typer
 import zarr
+from benchmark_utils import (
+    Limit,
+    Metric,
+    NumWorkers,
+    Output,
+    Plot,
+    PlotMetric,
+    Sweep,
+    report,
+    run_sweep,
+    summarize,
+    worker_counts,
+)
 from datago import DatagoClient
 
 READERS = ("datago", "tensorstore", "zarr", "zarr+zarrs")
@@ -73,64 +85,80 @@ async def read_pass(reader, store, count, workers, consume):
             await asyncio.gather(*(stream(array.getitem) for _ in range(workers)))
 
 
-async def benchmark(args, store):
-    shape = (args.samples, 256, 256)
-    chunks = (args.chunk_samples, 256, 256)
-    data = np.random.default_rng(42).integers(0, 4096, shape, dtype=np.uint16)
-    zarr.create_array(
-        store=str(store),
-        data=data,
-        chunks=chunks,
-        zarr_format=3,
-        compressors=[zarr.codecs.ZstdCodec(level=1)],
-    )
-    os.environ["DATAGO_MAX_TASKS"] = str(args.workers)
-    print(f"shape={shape} chunks={chunks} uint16 zstd=1 workers={args.workers}")
-    print(
-        " ".join(
-            f"{p}={version(p)}"
-            for p in ("datago", "tensorstore", "zarr", "zarrs", "numpy")
-        )
-    )
+async def compare_readers(store, data, workers, repeats):
+    """Median pass per reader; the untimed first pass checks every sample."""
+    count = len(data)
     times = {reader: [] for reader in READERS}
-    for run in range(args.repeats + 1):
+    for run in range(repeats + 1):
+        # Rotate the order so that no reader always runs on a colder cache.
         offset = run % len(READERS)
         for reader in READERS[offset:] + READERS[:offset]:
             seen = set()
 
             def consume(i, value):
-                if i in seen or not 0 <= i < args.samples:
+                if i in seen or not 0 <= i < count:
                     raise ValueError(f"{reader} returned unexpected index {i}")
                 seen.add(i)
                 if run == 0:
                     np.testing.assert_array_equal(value, data[i], strict=True)
 
             start = time.perf_counter()
-            await read_pass(reader, store, args.samples, args.workers, consume)
+            await read_pass(reader, store, count, workers, consume)
             elapsed = time.perf_counter() - start
-            if len(seen) != args.samples:
-                raise ValueError(
-                    f"{reader} delivered {len(seen)} of {args.samples} samples"
-                )
+            if len(seen) != count:
+                raise ValueError(f"{reader} delivered {len(seen)} of {count} samples")
             if run:
                 times[reader].append(elapsed)
+    pixels = count * data.shape[1] * data.shape[2]
+    return {
+        reader: summarize(count, statistics.median(runs), None, pixels, data.nbytes)
+        for reader, runs in times.items()
+    }
 
-    print("reader         median s   samples/s   decoded MiB/s")
-    for reader, runs in times.items():
-        seconds = statistics.median(runs)
-        print(
-            f"{reader:<14} {seconds:8.3f} {args.samples / seconds:11.1f} {data.nbytes / 2**20 / seconds:15.1f}"
+
+def main(
+    limit: Limit = 512,
+    num_workers: NumWorkers = 4,
+    sweep: Sweep = False,
+    chunk_samples: int = typer.Option(1, min=1, help="Samples per compressed chunk"),
+    repeats: int = typer.Option(3, min=1, help="Timed passes per reader"),
+    output: Output = "benchmark_zarr",
+    plot: Plot = False,
+    plot_metric: PlotMetric = Metric.fps,
+):
+    if num_workers < 1:
+        raise typer.BadParameter("--num-workers must be positive for Zarr readers")
+    shape = (limit, 256, 256)
+    chunks = (chunk_samples, 256, 256)
+    data = np.random.default_rng(42).integers(0, 4096, shape, dtype=np.uint16)
+    print(f"shape={shape} chunks={chunks} uint16 zstd=1 repeats={repeats}")
+    print(
+        " ".join(
+            f"{p}={version(p)}"
+            for p in ("datago", "tensorstore", "zarr", "zarrs", "numpy")
         )
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        store = Path(directory) / "data.zarr"
+        zarr.create_array(
+            store=str(store),
+            data=data,
+            chunks=chunks,
+            zarr_format=3,
+            compressors=[zarr.codecs.ZstdCodec(level=1)],
+        )
+        results = run_sweep(
+            worker_counts(num_workers, sweep),
+            lambda workers: asyncio.run(compare_readers(store, data, workers, repeats)),
+        )
+    report(
+        results,
+        output,
+        f"Local Zarr v3: {chunk_samples} sample(s) per chunk, median of {repeats}",
+        plot,
+        plot_metric,
+    )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--samples", type=int, default=512)
-    parser.add_argument("--chunk-samples", type=int, default=1)
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--repeats", type=int, default=3)
-    args = parser.parse_args()
-    if min(vars(args).values()) < 1:
-        parser.error("all arguments must be positive")
-    with tempfile.TemporaryDirectory() as directory:
-        asyncio.run(benchmark(args, Path(directory) / "data.zarr"))
+    typer.run(main)
