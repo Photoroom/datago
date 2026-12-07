@@ -1,28 +1,55 @@
-import json
-import time
+"""Read samples from a Dataroom database with Datago.
 
-import numpy as np
+Needs DATAROOM_API_URL and DATAROOM_API_KEY in the environment.
+"""
+
+from typing import Annotated
+
 import typer
-from benchmark_defaults import IMAGE_CONFIG
-from datago import DatagoClient
-from PIL import Image
-from raw_types import raw_array_to_numpy
-from tqdm import tqdm
+from benchmark_utils import (
+    IMAGE_CONFIG,
+    Limit,
+    Metric,
+    Output,
+    Plot,
+    PlotMetric,
+    Sweep,
+    image_metrics,
+    measure,
+    report,
+    run_sweep,
+    save_preview,
+    worker_counts,
+)
+from dataset import DatagoIterDataset
 
 
-def benchmark(
-    source: str = typer.Option("DATAGO_TEST_SOURCE", help="The source to test out"),
-    limit: int = typer.Option(2000, help="The number of samples to test on"),
-    crop_and_resize: bool = typer.Option(
-        True, help="Crop and resize the images on the fly"
-    ),
+def _sample_metrics(sample):
+    image = sample.get("image")
+    return (0, 0) if image is None else image_metrics(image)
+
+
+def main(
+    source: str = typer.Option("DATAGO_TEST_SOURCE", help="Dataroom source to read"),
+    limit: Limit = 2000,
+    num_workers: Annotated[
+        int | None,
+        typer.Option(
+            min=0,
+            help="Datago in-flight tasks; by default the CPU count capped by connections",
+        ),
+    ] = None,
+    sweep: Sweep = False,
+    crop_and_resize: bool = typer.Option(True, help="Crop and resize the images"),
+    encode_images: bool = typer.Option(True, help="Re-encode the images"),
     require_images: bool = typer.Option(True, help="Request the original images"),
     require_embeddings: bool = typer.Option(False, help="Request embeddings"),
-    test_masks: bool = typer.Option(True, help="Test masks"),
-    encode_images: bool = typer.Option(True, help="Re-compress all the images in PNG"),
+    test_masks: bool = typer.Option(True, help="Request segmentation masks"),
+    output: Output = "benchmark_db",
+    plot: Plot = False,
+    plot_metric: PlotMetric = Metric.fps,
 ):
-    print(f"Running benchmark for {source} - {limit} samples")
-    client_config = {
+    datago_config = {
         "source_type": "db",
         "source_config": {
             "page_size": 512,
@@ -36,60 +63,28 @@ def benchmark(
         "samples_buffer_size": 64,
         "limit": limit,
     }
-
     if crop_and_resize or encode_images:
-        client_config["image_config"] = IMAGE_CONFIG
+        datago_config["image_config"] = {
+            **IMAGE_CONFIG,
+            # Images can be re-encoded without being resized.
+            "crop_and_resize": crop_and_resize,
+            "pre_encode_images": encode_images,
+        }
 
-    if encode_images:
-        client_config["image_config"]["crop_and_resize"] = (  # type: ignore
-            crop_and_resize  # You may want to encode images without resizing them
+    def run(_workers):
+        result, last = measure(
+            "datago",
+            lambda: DatagoIterDataset(datago_config, return_python_types=True),
+            limit,
+            _sample_metrics,
         )
-        client_config["image_config"]["pre_encode_images"] = True  # type: ignore
+        if last.get("image") is not None:
+            save_preview(last["image"], "benchmark_last_image.png")
+        return {"datago": result}
 
-    client = DatagoClient(json.dumps(client_config))
-    client.start()  # Optional, but good practice to start the client to reduce latency to first sample (while you're instantiating models for instance)
-    start = time.time()
-
-    # Make sure in the following that we compare apples to apples, meaning in that case
-    # that we materialize the payloads in the python scope in the expected format
-    # (PIL.Image for images and masks for instance, numpy arrays for latents)
-    img, mask, masked_image = None, None, None
-    for _ in tqdm(range(limit), dynamic_ncols=True):
-        sample = client.get_sample()
-        if sample.id:
-            # Images are already PIL by default
-
-            # Bring the latents to numpy
-            if hasattr(sample, "latents"):
-                for _, latent_buffer in sample.latents.items():
-                    _latents = raw_array_to_numpy(latent_buffer)
-
-            # Bring the embeddings to numpy
-            if hasattr(sample, "coca_embedding"):
-                _embedding = np.array(sample.coca_embedding)
-
-    fps = limit / (time.time() - start)
-    print(f"FPS {fps:.2f}")
-    client.stop()
-
-    def save_img(img, path):
-        if isinstance(img, Image.Image):
-            img.save(path)
-        else:
-            # save the raw array to disk
-            with open(path, "wb") as f:
-                f.write(img.data)
-
-    # Save the last image as a test
-    if img is not None:
-        save_img(img, "benchmark_last_image.png")
-
-    if mask is not None:
-        save_img(mask, "benchmark_last_mask.png")
-
-    if masked_image is not None:
-        save_img(masked_image, "benchmark_last_masked_img.png")
+    results = run_sweep(worker_counts(num_workers, sweep), run)
+    report(results, output, f"Dataroom ({source}): Datago", plot, plot_metric)
 
 
 if __name__ == "__main__":
-    typer.run(benchmark)
+    typer.run(main)
