@@ -32,7 +32,6 @@ test = [
 
 dev = [
   "matplotlib",
-  "pandas",
   "prek>=0.2.29",
   "typer",
   "torch",

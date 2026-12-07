@@ -1,220 +1,141 @@
-import json
+"""Stream WebDataset shards over HTTP with Datago and the webdataset library."""
+
 import os
-import time
+from enum import Enum
 from functools import partial
-from typing import Any
 
 import typer
-from benchmark_defaults import IMAGE_CONFIG
+from benchmark_utils import (
+    IMAGE_CONFIG,
+    Limit,
+    Metric,
+    NumWorkers,
+    Output,
+    Plot,
+    PlotMetric,
+    StartMethod,
+    Sweep,
+    check_start_method,
+    image_metrics,
+    measure,
+    report,
+    run_sweep,
+    save_preview,
+    worker_counts,
+)
 from dataset import DatagoIterDataset
-from tqdm import tqdm
 
 
-# DataLoader workers pickle these under Python 3.14's default forkserver start
-# method, so they must be importable module-level functions, not lambdas.
-def _passthrough(x):
-    return x
+class Dataset(str, Enum):
+    pd12m = "pd12m"
+    fakein = "fakein"
+
+
+# PD12M holds high-resolution photos, FakeIN low-resolution ImageNet-like images.
+URLS = {
+    Dataset.pd12m: "https://huggingface.co/datasets/sayakpaul/pd12m-full/resolve/main/{00155..02480}.tar",
+    Dataset.fakein: "https://storage.googleapis.com/webdataset/fake-imagenet/imagenet-train-{000000..001281}.tar",
+}
+DATASET_NAMES = {Dataset.pd12m: "PD12M", Dataset.fakein: "FakeIN"}
+IMAGE_KEYS = ("jpg", "png")
+
+
+# DataLoader workers pickle these unless they are forked: keep them module-level.
+def _passthrough(batch):
+    return batch
 
 
 def _resize_images(sample, resize):
-    for key in ("jpg", "png"):
+    for key in IMAGE_KEYS:
         if key in sample:
             sample[key] = resize(sample[key])
     return sample
 
 
-def benchmark(
-    limit: int = typer.Option(1000, help="The number of samples to test on"),
+def _wds_metrics(sample):
+    return image_metrics(next(sample[key] for key in IMAGE_KEYS if key in sample))
+
+
+def main(
+    dataset: Dataset = typer.Option(
+        Dataset.pd12m, case_sensitive=False, help="Shards to stream"
+    ),
+    limit: Limit = 1000,
+    num_workers: NumWorkers = 8,
+    sweep: Sweep = False,
+    num_downloads: int = typer.Option(32, help="Concurrent shard downloads"),
     crop_and_resize: bool = typer.Option(
-        False, help="Crop and resize the images on the fly"
+        False, help="Resize the images on the fly in both loaders"
     ),
-    compare_wds: bool = typer.Option(True, help="Compare against torch dataloader"),
-    num_downloads: int = typer.Option(
-        32,
-        help="Number of concurrent downloads",
-    ),
-    num_workers: int = typer.Option(
-        8,
-        help="Number of CPU workers",
-    ),
-    sweep: bool = typer.Option(False, help="Sweep over the number of workers"),
-    plot: bool = typer.Option(
-        False, help="Whether to save a plot at the end of the run"
-    ),
+    compare_wds: bool = typer.Option(True, help="Also time the webdataset library"),
+    torch_start_method: StartMethod = "fork",
+    output: Output = "benchmark_webdataset",
+    plot: Plot = False,
+    plot_metric: PlotMetric = Metric.fps,
 ):
-    results: dict[Any, Any] = {}
-    if plot and not sweep:
-        print(
-            "Plot option only makes sense if we sweeped results, will not be used since sweep is False"
-        )
-        plot = False
-
-    # URL of the test bucket
-    # bucket = "https://storage.googleapis.com/webdataset/fake-imagenet"
-    # tail = "/imagenet-train-{000000..001281}.tar"
-    # source = "FakeIN"
-
-    bucket = "https://huggingface.co/datasets/sayakpaul/pd12m-full/resolve/"
-    tail = "main/{00155..02480}.tar"
-    source = "PD12M"
-
-    url = bucket + tail
-
-    print(
-        f"Benchmarking Datago WDS path on {url}.\nRunning benchmark for {limit} samples. Source {source}"
-    )
-
-    if sweep:
-        max_cpus = os.cpu_count() or 16
-
-        num_workers = 1
-        while num_workers < max_cpus:
-            results[num_workers] = benchmark(
-                limit,
-                crop_and_resize,
-                compare_wds,
-                num_downloads,
-                num_workers,
-                False,
-                False,
-            )
-            num_workers *= 2
-
-        # Save results to a json file
-        with open("benchmark_results_wds.json", "w") as f:
-            json.dump(results, f, indent=2)
-
-        if plot:
-            import matplotlib.pyplot as plt
-            import pandas as pd
-
-            # Convert to a DataFrame for plotting
-            df = pd.DataFrame(
-                {
-                    "Thread Count": [int(k) for k in results.keys()],
-                    "Datago FPS": [results[k]["datago"]["fps"] for k in results.keys()],
-                    "Webdataset FPS": [
-                        results[k]["webdataset"]["fps"] for k in results.keys()
-                    ],
-                }
-            )
-
-            # Plotting with vertical axis starting at 0
-            plt.figure(figsize=(10, 6))
-            plt.plot(
-                df["Thread Count"],
-                df["Datago FPS"],
-                marker="o",
-                label="Datago",
-            )
-            plt.plot(
-                df["Thread Count"],
-                df["Webdataset FPS"],
-                marker="o",
-                label="Webdataset",
-            )
-            plt.xlabel("Thread Count")
-            plt.ylabel("Frames Per Second (FPS)")
-            plt.title(f"Throughput: Datago vs Webdataset. Source: {source}")
-            plt.ylim(
-                0,
-                max(df["Datago FPS"].max(), df["Webdataset FPS"].max()) + 20,
-            )
-            plt.legend()
-            plt.grid(True)
-            plt.xticks(df["Thread Count"])
-            plt.tight_layout()
-            plt.savefig(
-                "bench_datago_webdataset.png",
-                format="PNG",
-                dpi=200,
-                bbox_inches="tight",
-            )
-            plt.close()
-
-        return results
-
-    # This setting is not exposed in the config, but an env variable can be used instead
-    os.environ["DATAGO_MAX_TASKS"] = str(num_workers)
-
-    client_config = {
+    check_start_method(torch_start_method)
+    if compare_wds:
+        import torchvision  # noqa: F401  Import Torch before any timing starts.
+        import webdataset  # noqa: F401
+    datago_config = {
         "source_type": "webdataset",
         "source_config": {
-            "url": url,
+            "url": URLS[dataset],
             "random_sampling": True,
             "seed": 42,
-            "concurrent_downloads": num_downloads,  # Number of concurrent TarballSample downloads and dispatch
-            "auth_token": os.environ.get("HF_TOKEN", default=""),
+            "concurrent_downloads": num_downloads,
+            "auth_token": os.environ.get("HF_TOKEN", ""),
         },
         "samples_buffer_size": 256,
         "limit": limit,
     }
-
     if crop_and_resize:
-        # Optionally add a custom image config to crop and resize the images on the fly
-        client_config["image_config"] = IMAGE_CONFIG
+        datago_config["image_config"] = IMAGE_CONFIG
 
-    # # Make sure in the following that we compare apples to apples, meaning in that case
-    # # that we materialize the payloads in the python scope in the expected format
-    # # (PIL.Image for images and masks for instance, numpy arrays for latents)
-    datago_dataset = DatagoIterDataset(client_config, return_python_types=True)
-    start = time.time()  # Note that the datago dataset will start preparing samples (up to the requested buffer size) at construction time
-
-    img, count = None, 0
-    for sample in tqdm(datago_dataset, desc="Datago", dynamic_ncols=True):
-        assert sample["id"] != ""
-        img = sample["image"]
-        count += 1
-
-    assert count == limit, f"Expected {limit} samples, got {count}"
-    fps = limit / (time.time() - start)
-    print(f"-- Datago WDS FPS {fps:.2f} - workers {num_workers}")
-    results = {"datago": {"fps": fps, "count": count}}
-    del datago_dataset
-
-    # Save the last image as a test
-    assert img is not None, "No image - benchmark did not run"
-    img.save("benchmark_last_image.png")
-
-    # Let's compare against a classic webdataset dataloader
-    if compare_wds:
+    def open_wds(workers):
         from torch.utils.data import DataLoader
         from torchvision import transforms
         from webdataset import WebDataset
 
-        print("\nBenchmarking webdataset library dataloader")
-        # Create a WebDataset instance
-        dataset = (
-            WebDataset(url, shardshuffle=False)
-            .shuffle(256)  # Optional: shuffle with buffer
-            .decode("pil")  # Decode images using PIL
-        )
+        wds = WebDataset(URLS[dataset], shardshuffle=False).shuffle(256).decode("pil")
         if crop_and_resize:
+            size = IMAGE_CONFIG["default_image_size"]
             resize = transforms.Resize(
-                (1024, 1024), interpolation=transforms.InterpolationMode.LANCZOS
+                (size, size), interpolation=transforms.InterpolationMode.LANCZOS
             )
-            dataset = dataset.map(partial(_resize_images, resize=resize))
-
-        dataloader: DataLoader = DataLoader(
-            dataset,
+            wds = wds.map(partial(_resize_images, resize=resize))
+        loader = DataLoader(
+            wds,
             batch_size=1,
-            num_workers=num_workers,
-            prefetch_factor=8,  # Didn't sweep on that, but probably not super impactful
+            num_workers=workers,
+            prefetch_factor=8 if workers > 0 else None,
             collate_fn=_passthrough,
+            multiprocessing_context=torch_start_method if workers > 0 else None,
         )
+        return (item for batch in loader for item in batch)
 
-        # Iterate over the DataLoader
-        start = time.time()
-        n_images = 0
-        for n_images, _ in enumerate(tqdm(dataloader, desc="WDS", dynamic_ncols=True)):
-            if n_images > limit:
-                break
-        fps = n_images / (time.time() - start)
-        print(f"-- Webdataset lib FPS ({num_workers} processes) {fps:.2f}")
-
-        results["webdataset"] = {"fps": fps, "count": n_images}
+    def run(workers):
+        results = {}
+        results["datago"], last = measure(
+            "datago",
+            lambda: DatagoIterDataset(datago_config, return_python_types=True),
+            limit,
+            lambda sample: image_metrics(sample["image"]),
+        )
+        save_preview(last["image"], "benchmark_last_image.png")
+        if compare_wds:
+            results["webdataset"], _ = measure(
+                "webdataset", lambda: open_wds(workers), limit, _wds_metrics
+            )
         return results
+
+    print(f"Reading {limit} samples per loader from {URLS[dataset]}")
+    results = run_sweep(worker_counts(num_workers, sweep), run)
+    title = f"WebDataset ({DATASET_NAMES[dataset]}): Datago vs webdataset"
+    if crop_and_resize:
+        title += ", crop and resize"
+    report(results, output, title, plot, plot_metric)
 
 
 if __name__ == "__main__":
-    typer.run(benchmark)
+    typer.run(main)
