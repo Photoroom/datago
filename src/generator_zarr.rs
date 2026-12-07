@@ -425,9 +425,10 @@ impl StoreReader {
                 OpenError::Fatal(format!("cannot initialize S3 for {location}: {e}"))
             })?;
         let client: Arc<dyn ObjectStore> = bucket.client.clone();
-        let store = AsyncObjectStore::new(PrefixStore::new(client, prefix));
+        let store = Arc::new(AsyncObjectStore::new(PrefixStore::new(client, prefix)));
         let mut store: AsyncReadableStorage = Arc::new(AsyncS3Store {
             store,
+            runtime: bucket.runtime,
             permits: bucket.permits,
         });
         if let Some(cache) = &self.cache {
@@ -744,15 +745,24 @@ fn validate_dtype(dtype: String) -> Result<String, String> {
 }
 
 struct AsyncS3Store {
-    store: AsyncObjectStore<PrefixStore<Arc<dyn ObjectStore>>>,
+    store: Arc<AsyncObjectStore<PrefixStore<Arc<dyn ObjectStore>>>>,
+    runtime: Arc<S3Runtime>,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
 #[async_trait::async_trait]
 impl AsyncReadableStorageTraits for AsyncS3Store {
     async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
-        let _permit = self.permits.acquire().await.expect("S3 semaphore closed");
-        self.store.get(key).await
+        let store = self.store.clone();
+        let key = key.clone();
+        let permits = self.permits.clone();
+        self.runtime
+            .spawn(async move {
+                let _permit = permits.acquire().await.expect("S3 semaphore closed");
+                store.get(&key).await
+            })
+            .await
+            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))?
     }
 
     async fn get_partial_many<'a>(
@@ -766,23 +776,38 @@ impl AsyncReadableStorageTraits for AsyncS3Store {
             let bytes = self.get(key).await?;
             return Ok(bytes.map(|b| stream::iter([Ok(b)]).boxed()));
         }
-        let _permit = self.permits.acquire().await.expect("S3 semaphore closed");
-        let results = self
-            .store
-            .get_partial_many(key, Box::new(first.into_iter().chain(ranges)))
-            .await?;
-        match results {
-            Some(parts) => {
-                let parts: Vec<_> = parts.collect().await;
-                Ok(Some(stream::iter(parts).boxed()))
-            }
-            None => Ok(None),
-        }
+        let store = self.store.clone();
+        let key = key.clone();
+        let permits = self.permits.clone();
+        let ranges: Vec<_> = first.into_iter().chain(ranges).collect();
+        let parts = self
+            .runtime
+            .spawn(async move {
+                let _permit = permits.acquire().await.expect("S3 semaphore closed");
+                let results = store
+                    .get_partial_many(&key, Box::new(ranges.into_iter()))
+                    .await?;
+                match results {
+                    Some(parts) => Ok::<_, StorageError>(Some(parts.collect::<Vec<_>>().await)),
+                    None => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))??;
+        Ok(parts.map(|parts| stream::iter(parts).boxed()))
     }
 
     async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
-        let _permit = self.permits.acquire().await.expect("S3 semaphore closed");
-        self.store.size_key(key).await
+        let store = self.store.clone();
+        let key = key.clone();
+        let permits = self.permits.clone();
+        self.runtime
+            .spawn(async move {
+                let _permit = permits.acquire().await.expect("S3 semaphore closed");
+                store.size_key(&key).await
+            })
+            .await
+            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))?
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -1054,8 +1079,18 @@ impl ReadableStorageTraits for S3ReadMonitor {
     }
 }
 
-// One I/O runtime drives requests from all synchronous Zarr decoders in a pass.
+// One I/O runtime drives S3 requests separately from worker decode/resize threads.
 struct S3Runtime(Option<tokio::runtime::Runtime>);
+
+impl S3Runtime {
+    fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0.as_ref().unwrap().spawn(future)
+    }
+}
 
 impl S3Bucket {
     fn block_on<F: Future>(&self, future: F) -> F::Output {
