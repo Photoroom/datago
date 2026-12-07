@@ -1,6 +1,6 @@
 use crate::disk_cache::{CachedSourceConfig, DiskCache};
-use crate::http_client::HttpSourceContext;
 use crate::image_processing::{ARAwareTransform, ImageEncoding};
+use crate::source::CachedSourceContext;
 use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::worker_http;
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
@@ -408,13 +408,13 @@ pub(crate) struct DbSource {
     retries: u8,
 }
 
-impl Source<HttpSourceContext<'_>> for DbSource {
+impl Source<CachedSourceContext<'_>> for DbSource {
     const NAME: &'static str = "DB";
     type Config = CachedSourceConfig<SourceDBConfig>;
     /// The metadata of one sample, as returned by the API.
     type Item = serde_json::Value;
 
-    fn new(options: Self::Config, context: &HttpSourceContext<'_>) -> Result<Self, String> {
+    fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         check_partition(options.source.rank, options.source.world_size)?;
         let cache = options.cache(context.job_cache, Some("db"))?;
         let config = options.source;
@@ -675,7 +675,7 @@ mod tests {
             world_size: 1,
         };
 
-        let context = HttpSourceContext {
+        let context = CachedSourceContext {
             settings: &crate::source::SourceContext {
                 image_transform: Arc::new(None),
                 encoding: ImageEncoding::default(),
