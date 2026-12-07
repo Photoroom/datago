@@ -742,7 +742,10 @@ uv run --group dev python/benchmark_webdataset.py --dataset fakein --sweep --lim
 ## Webdataset: PD12M
 
 PD12M holds high-resolution images, so decoding dominates and spreading it over
-cores matters more.
+cores matters more. Without processing, Datago delivers about 300 to 360
+images/s from 8 workers on, against at most 41 for webdataset. At that point
+Datago hands about 3.5 GB/s of decoded pixels to the Python process, which
+becomes the bottleneck.
 
 ### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - no processing
 ![AMD EPYC 7R13, PD12M over HTTP](assets/epyc_wds_pd12m.png)
@@ -755,7 +758,8 @@ uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep --limi
 Adding image processing (crop and resize to Transformer compatible size buckets)
 makes the work spread more important. If you're training a diffusion model or an
 image encoder from a diverse set of images, this is likely to be the most
-realistic micro-benchmark.
+realistic micro-benchmark. Smaller outputs lift the Python bottleneck: Datago
+scales to about 960 images/s at 128 workers, against at most 85 for webdataset.
 
 ![AMD EPYC 7R13, PD12M over HTTP with crop and resize](assets/epyc_wds_pd12m_processing.png)
 
