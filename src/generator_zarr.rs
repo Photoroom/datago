@@ -19,11 +19,9 @@ use zarrs::array::{
 use zarrs::array_subset::ArraySubset;
 use zarrs::filesystem::FilesystemStore;
 use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
-use zarrs::storage::storage_adapter::async_to_sync::{
-    AsyncToSyncBlockOn, AsyncToSyncStorageAdapter,
-};
 use zarrs::storage::{
-    MaybeBytesIterator, ReadableStorage, ReadableStorageTraits, StorageError, StoreKey,
+    AsyncReadableStorageTraits, MaybeBytes, MaybeBytesIterator, ReadableStorage,
+    ReadableStorageTraits, StorageError, StoreKey,
 };
 use zarrs_object_store::object_store::{
     aws::{AmazonS3, AmazonS3Builder},
@@ -146,7 +144,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
     fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         let config = &options.source;
         check_partition(config.rank, config.world_size)?;
-        let mut s3 = S3Pool::default();
+        let mut s3 = S3Pool::new(context.settings.max_connections.clamp(1, 64));
         let remote_store = config.store.starts_with("s3://");
         let is_manifest = config.store.ends_with(".txt")
             && (remote_store || !LocalPath::new(&config.store).is_dir());
@@ -454,8 +452,7 @@ impl StoreReader {
             })?;
         let client: Arc<dyn ObjectStore> = bucket.client.clone();
         let store = AsyncObjectStore::new(PrefixStore::new(client, prefix));
-        let mut store: ReadableStorage =
-            Arc::new(AsyncToSyncStorageAdapter::new(Arc::new(store), bucket));
+        let mut store: ReadableStorage = Arc::new(S3Store { store, bucket });
         if let Some(cache) = &self.cache {
             store = Arc::new(CachedStore {
                 store,
@@ -578,15 +575,17 @@ impl OpenArray {
     }
 }
 
-#[derive(Default)]
 struct S3Pool {
+    max_requests: usize,
     runtime: Option<Arc<S3Runtime>>,
+    permits: Arc<tokio::sync::Semaphore>,
     clients: HashMap<String, Arc<AmazonS3>>,
 }
 
 struct S3Bucket {
     client: Arc<AmazonS3>,
     runtime: Arc<S3Runtime>,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 fn s3_location(location: &str) -> Result<(String, Path), StoreError> {
@@ -596,6 +595,15 @@ fn s3_location(location: &str) -> Result<(String, Path), StoreError> {
 }
 
 impl S3Pool {
+    fn new(max_requests: usize) -> Self {
+        Self {
+            max_requests,
+            runtime: None,
+            permits: Arc::new(tokio::sync::Semaphore::new(max_requests)),
+            clients: HashMap::new(),
+        }
+    }
+
     fn bucket(&mut self, name: &str) -> Result<S3Bucket, StoreError> {
         let client = match self.clients.entry(name.into()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -604,8 +612,9 @@ impl S3Pool {
             )),
         };
         if self.runtime.is_none() {
+            let workers = num_cpus::get().clamp(2, 4).min(self.max_requests.max(1));
             let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(workers)
                 .enable_all()
                 .build()?;
             self.runtime = Some(Arc::new(S3Runtime(Some(runtime))));
@@ -613,7 +622,54 @@ impl S3Pool {
         Ok(S3Bucket {
             client: client.clone(),
             runtime: self.runtime.as_ref().unwrap().clone(),
+            permits: self.permits.clone(),
         })
+    }
+}
+
+struct S3Store {
+    store: AsyncObjectStore<PrefixStore<Arc<dyn ObjectStore>>>,
+    bucket: S3Bucket,
+}
+
+impl ReadableStorageTraits for S3Store {
+    fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        self.bucket.run(self.store.get(key))
+    }
+
+    fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        ranges: ByteRangeIterator<'a>,
+    ) -> Result<MaybeBytesIterator<'a>, StorageError> {
+        let mut ranges = ranges.peekable();
+        let first = ranges.next();
+        if first == Some(ByteRange::FromStart(0, None)) && ranges.peek().is_none() {
+            return Ok(self
+                .get(key)?
+                .map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _));
+        }
+        self.bucket.run(async {
+            let results = self
+                .store
+                .get_partial_many(key, Box::new(first.into_iter().chain(ranges)))
+                .await?;
+            match results {
+                Some(stream) => {
+                    let parts: Vec<_> = stream.collect().await;
+                    Ok(Some(Box::new(parts.into_iter()) as _))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        self.bucket.run(self.store.size_key(key))
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        self.store.supports_get_partial()
     }
 }
 
@@ -659,6 +715,17 @@ struct CachedStore {
 }
 
 impl ReadableStorageTraits for CachedStore {
+    fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        let cache_key = format!("{}/{}", self.namespace, key.as_str());
+        match self.cache.get(&cache_key) {
+            Some(bytes) => Ok(Some(bytes)),
+            None => Ok(self
+                .store
+                .get(key)?
+                .inspect(|bytes| self.cache.insert(&cache_key, bytes.clone()))),
+        }
+    }
+
     fn get_partial_many<'a>(
         &'a self,
         key: &StoreKey,
@@ -671,15 +738,9 @@ impl ReadableStorageTraits for CachedStore {
                 .store
                 .get_partial_many(key, Box::new(first.into_iter().chain(ranges)));
         }
-        let cache_key = format!("{}/{}", self.namespace, key.as_str());
-        let bytes = match self.cache.get(&cache_key) {
-            Some(bytes) => Some(bytes),
-            None => self
-                .store
-                .get(key)?
-                .inspect(|bytes| self.cache.insert(&cache_key, bytes.clone())),
-        };
-        Ok(bytes.map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _))
+        Ok(self
+            .get(key)?
+            .map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _))
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
@@ -707,6 +768,10 @@ impl S3ReadMonitor {
 }
 
 impl ReadableStorageTraits for S3ReadMonitor {
+    fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        self.store.get(key).inspect_err(|e| self.record(e))
+    }
+
     fn get_partial_many<'a>(
         &'a self,
         key: &StoreKey,
@@ -732,10 +797,17 @@ impl ReadableStorageTraits for S3ReadMonitor {
 // One I/O runtime drives requests from all synchronous Zarr decoders in a pass.
 struct S3Runtime(Option<tokio::runtime::Runtime>);
 
-impl AsyncToSyncBlockOn for S3Bucket {
+impl S3Bucket {
     fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _guard = self.runtime.0.as_ref().unwrap().enter();
         futures::executor::block_on(future)
+    }
+
+    fn run<F: Future>(&self, future: F) -> F::Output {
+        self.block_on(async {
+            let _permit = self.permits.acquire().await.expect("S3 semaphore closed");
+            future.await
+        })
     }
 }
 

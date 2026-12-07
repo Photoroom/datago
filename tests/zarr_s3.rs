@@ -1,7 +1,7 @@
 use datago::DatagoClient;
 use serde_json::json;
 use std::time::Duration;
-use wiremock::matchers::{header, header_exists, method, path, query_param};
+use wiremock::matchers::{header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // AmazonS3Builder reads process-wide credentials and endpoint settings.
@@ -20,24 +20,13 @@ async fn mock_s3() -> (tokio::sync::MutexGuard<'static, ()>, MockServer) {
 }
 
 async fn mount_object(s3: &MockServer, key: &str, bytes: Vec<u8>) {
-    let size = bytes.len();
-    let response = |status: u16| {
-        ResponseTemplate::new(status)
-            .insert_header("etag", "\"fixture\"")
-            .insert_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-    };
-    Mock::given(method("HEAD"))
-        .and(path(key))
-        .respond_with(response(200).insert_header("content-length", size.to_string()))
-        .mount(s3)
-        .await;
     Mock::given(method("GET"))
         .and(path(key))
         .and(header_exists("authorization"))
-        .and(header("range", format!("bytes=0-{}", size - 1)))
         .respond_with(
-            response(206)
-                .insert_header("content-range", format!("bytes 0-{}/{size}", size - 1))
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"fixture\"")
+                .insert_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
                 .set_body_bytes(bytes),
         )
         .mount(s3)
@@ -259,7 +248,7 @@ async fn child_metadata_access_denial_fails_whole_array_and_slice_passes() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("remote.txt");
     std::fs::write(&manifest, "s3://bucket/denied.zarr").unwrap();
-    Mock::given(method("HEAD"))
+    Mock::given(method("GET"))
         .and(path("/bucket/denied.zarr/0/zarr.json"))
         .respond_with(ResponseTemplate::new(403))
         .mount(&s3)
