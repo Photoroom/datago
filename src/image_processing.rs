@@ -146,31 +146,67 @@ pub fn aspect_ratio_to_str(size: (u32, u32)) -> String {
     ar_str
 }
 
+fn u16_pixels(buffer: &[u8]) -> Vec<u16> {
+    buffer
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
+        .collect()
+}
+
 fn image_to_dyn_image(dst_image: &Image) -> image::DynamicImage {
     // Convert the fast_image_resize::Image back to image::DynamicImage
     let width = dst_image.width();
     let height = dst_image.height();
-    let pixels = dst_image.buffer().to_vec();
 
     match dst_image.pixel_type() {
         fr::PixelType::U8x3 => {
-            let img_buffer = image::RgbImage::from_raw(width, height, pixels).unwrap();
+            let img_buffer =
+                image::RgbImage::from_raw(width, height, dst_image.buffer().to_vec()).unwrap();
             image::DynamicImage::ImageRgb8(img_buffer)
         }
         fr::PixelType::U8x4 => {
-            let img_buffer = image::RgbaImage::from_raw(width, height, pixels).unwrap();
+            let img_buffer =
+                image::RgbaImage::from_raw(width, height, dst_image.buffer().to_vec()).unwrap();
             image::DynamicImage::ImageRgba8(img_buffer)
         }
-
         fr::PixelType::U8x2 => {
-            let img_buffer = image::GrayAlphaImage::from_raw(width, height, pixels).unwrap();
+            let img_buffer =
+                image::GrayAlphaImage::from_raw(width, height, dst_image.buffer().to_vec())
+                    .unwrap();
             image::DynamicImage::ImageLumaA8(img_buffer)
         }
         fr::PixelType::U8 => {
-            let img_buffer = image::GrayImage::from_raw(width, height, pixels).unwrap();
+            let img_buffer =
+                image::GrayImage::from_raw(width, height, dst_image.buffer().to_vec()).unwrap();
             image::DynamicImage::ImageLuma8(img_buffer)
         }
-
+        fr::PixelType::U16 => {
+            let img_buffer =
+                image::ImageBuffer::from_raw(width, height, u16_pixels(dst_image.buffer()))
+                    .unwrap();
+            image::DynamicImage::ImageLuma16(img_buffer)
+        }
+        fr::PixelType::U16x2 => {
+            let img_buffer =
+                image::ImageBuffer::from_raw(width, height, u16_pixels(dst_image.buffer()))
+                    .unwrap();
+            image::DynamicImage::ImageLumaA16(img_buffer)
+        }
+        fr::PixelType::U16x3 => {
+            let img_buffer =
+                image::ImageBuffer::from_raw(width, height, u16_pixels(dst_image.buffer()))
+                    .unwrap();
+            image::DynamicImage::ImageRgb16(img_buffer)
+        }
+        fr::PixelType::U16x4 => {
+            let img_buffer =
+                image::ImageBuffer::from_raw(width, height, u16_pixels(dst_image.buffer()))
+                    .unwrap();
+            image::DynamicImage::ImageRgba16(img_buffer)
+        }
         _ => panic!("Unsupported pixel type: {:?}", dst_image.pixel_type()),
     }
 }
@@ -285,11 +321,17 @@ impl ARAwareTransform {
                 image.clone()
             } else {
                 let image_pixel_type = image.pixel_type().unwrap();
-                if image_pixel_type == fr::PixelType::U8
-                    || image_pixel_type == fr::PixelType::U8x2
-                    || image_pixel_type == fr::PixelType::U8x3
-                    || image_pixel_type == fr::PixelType::U8x4
-                {
+                if matches!(
+                    image_pixel_type,
+                    fr::PixelType::U8
+                        | fr::PixelType::U8x2
+                        | fr::PixelType::U8x3
+                        | fr::PixelType::U8x4
+                        | fr::PixelType::U16
+                        | fr::PixelType::U16x2
+                        | fr::PixelType::U16x3
+                        | fr::PixelType::U16x4
+                ) {
                     // Fast path with the fast_image_resize library
 
                     // Calculate the scale factors for both dimensions
@@ -868,9 +910,21 @@ mod tests {
     }
 
     #[test]
+    fn test_image_to_dyn_image_u16() {
+        let mut img = Image::new(2, 2, fr::PixelType::U16x4);
+        let values: Vec<u16> = (0u16..16).map(|i| i * 1000).collect();
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        img.buffer_mut().copy_from_slice(&bytes);
+
+        let dyn_img = image_to_dyn_image(&img);
+        assert_eq!(dyn_img.color(), image::ColorType::Rgba16);
+        assert_eq!(dyn_img.as_rgba16().unwrap().as_raw(), &values);
+    }
+
+    #[test]
     #[should_panic(expected = "Unsupported pixel type")]
     fn test_image_to_dyn_image_unsupported() {
-        let img = Image::new(1, 1, fr::PixelType::U16);
+        let img = Image::new(1, 1, fr::PixelType::I32);
         image_to_dyn_image(&img);
     }
 
