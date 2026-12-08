@@ -156,7 +156,7 @@ fn u16_pixels(buffer: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn image_to_dyn_image(dst_image: &Image) -> image::DynamicImage {
+fn image_to_dyn_image(dst_image: Image<'static>) -> image::DynamicImage {
     // Convert the fast_image_resize::Image back to image::DynamicImage
     let width = dst_image.width();
     let height = dst_image.height();
@@ -164,23 +164,22 @@ fn image_to_dyn_image(dst_image: &Image) -> image::DynamicImage {
     match dst_image.pixel_type() {
         fr::PixelType::U8x3 => {
             let img_buffer =
-                image::RgbImage::from_raw(width, height, dst_image.buffer().to_vec()).unwrap();
+                image::RgbImage::from_raw(width, height, dst_image.into_vec()).unwrap();
             image::DynamicImage::ImageRgb8(img_buffer)
         }
         fr::PixelType::U8x4 => {
             let img_buffer =
-                image::RgbaImage::from_raw(width, height, dst_image.buffer().to_vec()).unwrap();
+                image::RgbaImage::from_raw(width, height, dst_image.into_vec()).unwrap();
             image::DynamicImage::ImageRgba8(img_buffer)
         }
         fr::PixelType::U8x2 => {
             let img_buffer =
-                image::GrayAlphaImage::from_raw(width, height, dst_image.buffer().to_vec())
-                    .unwrap();
+                image::GrayAlphaImage::from_raw(width, height, dst_image.into_vec()).unwrap();
             image::DynamicImage::ImageLumaA8(img_buffer)
         }
         fr::PixelType::U8 => {
             let img_buffer =
-                image::GrayImage::from_raw(width, height, dst_image.buffer().to_vec()).unwrap();
+                image::GrayImage::from_raw(width, height, dst_image.into_vec()).unwrap();
             image::DynamicImage::ImageLuma8(img_buffer)
         }
         fr::PixelType::U16 => {
@@ -305,96 +304,71 @@ impl ARAwareTransform {
         }
     }
 
+    pub(crate) fn target_size(
+        &self,
+        width: u32,
+        height: u32,
+        aspect_ratio_input: Option<&str>,
+    ) -> (u32, u32) {
+        let closest;
+        let aspect_ratio = match aspect_ratio_input {
+            Some(ar) => ar,
+            None => {
+                closest = self.get_closest_aspect_ratio(width as i32, height as i32);
+                closest.as_str()
+            }
+        };
+        *self
+            .aspect_ratio_to_size
+            .get(aspect_ratio)
+            .expect("Aspect ratio not found in aspect ratio to size map")
+    }
+
     pub async fn crop_and_resize(
         &self,
         image: &image::DynamicImage,
         aspect_ratio_input: Option<&String>,
     ) -> image::DynamicImage {
-        let aspect_ratio = match aspect_ratio_input {
-            Some(ar) => ar.to_string(),
-            None => self.get_closest_aspect_ratio(image.width() as i32, image.height() as i32),
-        };
-
-        if let Some(target_size) = self.aspect_ratio_to_size.get(&aspect_ratio) {
-            // Check if resize is actually needed
-            if image.width() == target_size.0 && image.height() == target_size.1 {
-                image.clone()
-            } else {
-                let image_pixel_type = image.pixel_type().unwrap();
-                if matches!(
-                    image_pixel_type,
-                    fr::PixelType::U8
-                        | fr::PixelType::U8x2
-                        | fr::PixelType::U8x3
-                        | fr::PixelType::U8x4
-                        | fr::PixelType::U16
-                        | fr::PixelType::U16x2
-                        | fr::PixelType::U16x3
-                        | fr::PixelType::U16x4
-                ) {
-                    // Fast path with the fast_image_resize library
-
-                    // Calculate the scale factors for both dimensions
-                    let scale_x = target_size.0 as f64 / image.width() as f64;
-                    let scale_y = target_size.1 as f64 / image.height() as f64;
-
-                    // Use the larger scale factor to ensure one dimension matches target
-                    // and the other is at least the target size
-                    let scale = scale_x.max(scale_y);
-
-                    let new_width = (image.width() as f64 * scale).round() as u32;
-                    let new_height = (image.height() as f64 * scale).round() as u32;
-
-                    let mut dst_image =
-                        Image::new(new_width, new_height, image.pixel_type().unwrap());
-
-                    let mut resizer = Resizer::new();
-
-                    let resize_options = ResizeOptions::new()
-                        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3));
-
-                    resizer
-                        .resize(image, &mut dst_image, &resize_options)
-                        .unwrap();
-
-                    // Crop the resized image to the target size
-                    let mut final_image =
-                        Image::new(target_size.0, target_size.1, image.pixel_type().unwrap());
-
-                    let crop_box = fr::CropBox::fit_src_into_dst_size(
-                        new_width,
-                        new_height,
-                        target_size.0,
-                        target_size.1,
-                        None, // Default to center crop
-                    );
-
-                    resizer
-                        .resize(
-                            &dst_image,
-                            &mut final_image,
-                            &ResizeOptions::new().crop(
-                                crop_box.left,
-                                crop_box.top,
-                                crop_box.width,
-                                crop_box.height,
-                            ),
-                        )
-                        .unwrap();
-
-                    image_to_dyn_image(&final_image)
-                } else {
-                    image.resize_to_fill(
-                        target_size.0,
-                        target_size.1,
-                        image::imageops::FilterType::Lanczos3,
-                    )
-                }
-            }
+        let target_size = self.target_size(
+            image.width(),
+            image.height(),
+            aspect_ratio_input.map(String::as_str),
+        );
+        if image.width() == target_size.0 && image.height() == target_size.1 {
+            return image.clone();
+        }
+        let image_pixel_type = image.pixel_type().unwrap();
+        if matches!(
+            image_pixel_type,
+            fr::PixelType::U8
+                | fr::PixelType::U8x2
+                | fr::PixelType::U8x3
+                | fr::PixelType::U8x4
+                | fr::PixelType::U16
+                | fr::PixelType::U16x2
+                | fr::PixelType::U16x3
+                | fr::PixelType::U16x4
+        ) {
+            let mut dst_image = Image::new(target_size.0, target_size.1, image_pixel_type);
+            let mut resizer = Resizer::new();
+            resizer
+                .resize(image, &mut dst_image, &center_crop_resize_options())
+                .unwrap();
+            image_to_dyn_image(dst_image)
         } else {
-            panic!("Aspect ratio not found in aspect ratio to size map");
+            image.resize_to_fill(
+                target_size.0,
+                target_size.1,
+                image::imageops::FilterType::Lanczos3,
+            )
         }
     }
+}
+
+pub(crate) fn center_crop_resize_options() -> ResizeOptions {
+    ResizeOptions::new()
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3))
+        .fit_into_destination(Some((0.5, 0.5)))
 }
 
 // ------------------------------------------------------------------------
@@ -869,7 +843,7 @@ mod tests {
             *item = (i % 256) as u8;
         }
 
-        let dyn_img = image_to_dyn_image(&img);
+        let dyn_img = image_to_dyn_image(img);
         assert_eq!(dyn_img.width(), width);
         assert_eq!(dyn_img.height(), height);
         assert_eq!(dyn_img.color(), image::ColorType::Rgb8);
@@ -886,7 +860,7 @@ mod tests {
             *item = ((i * 63) % 256) as u8;
         }
 
-        let dyn_img = image_to_dyn_image(&img);
+        let dyn_img = image_to_dyn_image(img);
         assert_eq!(dyn_img.width(), width);
         assert_eq!(dyn_img.height(), height);
         assert_eq!(dyn_img.color(), image::ColorType::Rgba8);
@@ -903,7 +877,7 @@ mod tests {
             *item = (i % 256) as u8;
         }
 
-        let dyn_img = image_to_dyn_image(&img);
+        let dyn_img = image_to_dyn_image(img);
         assert_eq!(dyn_img.width(), width);
         assert_eq!(dyn_img.height(), height);
         assert_eq!(dyn_img.color(), image::ColorType::L8);
@@ -916,7 +890,7 @@ mod tests {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
         img.buffer_mut().copy_from_slice(&bytes);
 
-        let dyn_img = image_to_dyn_image(&img);
+        let dyn_img = image_to_dyn_image(img);
         assert_eq!(dyn_img.color(), image::ColorType::Rgba16);
         assert_eq!(dyn_img.as_rgba16().unwrap().as_raw(), &values);
     }
@@ -925,7 +899,7 @@ mod tests {
     #[should_panic(expected = "Unsupported pixel type")]
     fn test_image_to_dyn_image_unsupported() {
         let img = Image::new(1, 1, fr::PixelType::I32);
-        image_to_dyn_image(&img);
+        image_to_dyn_image(img);
     }
 
     #[test]

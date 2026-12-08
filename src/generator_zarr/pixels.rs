@@ -1,6 +1,12 @@
 //! Interpret a selected Zarr sample as pixels for the shared image pipeline.
+use crate::image_processing::{
+    center_crop_resize_options, image_to_payload, ARAwareTransform, ImageEncoding,
+};
+use crate::structs::ImagePayload;
+use fast_image_resize as fr;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageError, ImageResult};
 use serde::Deserialize;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,8 +62,127 @@ impl ImageSpec {
         })
     }
 
+    pub(super) async fn to_payload(
+        self,
+        bytes: Vec<u8>,
+        transform: &Option<ARAwareTransform>,
+        encoding: ImageEncoding,
+    ) -> ImageResult<ImagePayload> {
+        if let Some(result) = self.try_raw_payload(&bytes, transform.as_ref(), encoding) {
+            return result;
+        }
+        let image = self.decode(&bytes)?;
+        image_to_payload(image, transform, &String::new(), encoding).await
+    }
+
+    // Resize raw U8/U16 buffers directly into ImagePayload without an intermediate
+    // DynamicImage allocation or full-resolution CHW->HWC transpose.
+    fn try_raw_payload(
+        self,
+        bytes: &[u8],
+        transform: Option<&ARAwareTransform>,
+        encoding: ImageEncoding,
+    ) -> Option<ImageResult<ImagePayload>> {
+        if encoding.encode_images || encoding.img_to_rgb8 {
+            return None;
+        }
+        let (pixel_type, plane_pixel_type) = match self.color {
+            ColorType::L8 => (fr::PixelType::U8, fr::PixelType::U8),
+            ColorType::La8 => (fr::PixelType::U8x2, fr::PixelType::U8),
+            ColorType::Rgb8 => (fr::PixelType::U8x3, fr::PixelType::U8),
+            ColorType::Rgba8 => (fr::PixelType::U8x4, fr::PixelType::U8),
+            ColorType::L16 => (fr::PixelType::U16, fr::PixelType::U16),
+            ColorType::La16 => (fr::PixelType::U16x2, fr::PixelType::U16),
+            ColorType::Rgb16 => (fr::PixelType::U16x3, fr::PixelType::U16),
+            ColorType::Rgba16 => (fr::PixelType::U16x4, fr::PixelType::U16),
+            _ => return None,
+        };
+        let transform = transform?;
+        let pixel_bytes = usize::from(self.color.bytes_per_pixel());
+        let expected_len = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(pixel_bytes)?;
+        if bytes.len() != expected_len {
+            return Some(Err(ImageError::IoError(std::io::Error::other(
+                "invalid Zarr image byte length",
+            ))));
+        }
+
+        let (dst_w, dst_h) = transform.target_size(self.width, self.height, None);
+        if dst_w == self.width && dst_h == self.height {
+            return None;
+        }
+
+        let channels = usize::from(self.color.channel_count());
+        let bit_depth = usize::from(self.color.bits_per_pixel()) / channels;
+        // Zarr channels are independent planes, not alpha-premultiplied RGBA.
+        let options = center_crop_resize_options().use_alpha(false);
+        let mut resizer = fr::Resizer::new();
+
+        let data = if channels == 1 || matches!(self.layout, ImageLayout::Hwc) {
+            let src = match fr::images::ImageRef::new(self.width, self.height, bytes, pixel_type) {
+                Ok(src) => src,
+                Err(e) => return Some(Err(ImageError::IoError(std::io::Error::other(e)))),
+            };
+            let mut dst = fr::images::Image::new(dst_w, dst_h, pixel_type);
+            if let Err(e) = resizer.resize(&src, &mut dst, &options) {
+                return Some(Err(ImageError::IoError(std::io::Error::other(e))));
+            }
+            dst.into_vec()
+        } else {
+            // Resize each contiguous CHW plane first, then interleave the smaller output.
+            let channel_bytes = pixel_bytes / channels;
+            let plane_len = expected_len / channels;
+            let mut dst_plane = fr::images::Image::new(dst_w, dst_h, plane_pixel_type);
+            let mut out = vec![0u8; dst_w as usize * dst_h as usize * pixel_bytes];
+            for (c, plane) in bytes.chunks_exact(plane_len).enumerate() {
+                let src = match fr::images::ImageRef::new(
+                    self.width,
+                    self.height,
+                    plane,
+                    plane_pixel_type,
+                ) {
+                    Ok(src) => src,
+                    Err(e) => return Some(Err(ImageError::IoError(std::io::Error::other(e)))),
+                };
+                if let Err(e) = resizer.resize(&src, &mut dst_plane, &options) {
+                    return Some(Err(ImageError::IoError(std::io::Error::other(e))));
+                }
+                interleave_plane(dst_plane.buffer(), &mut out, c, pixel_bytes, channel_bytes);
+            }
+            out
+        };
+
+        Some(Ok(ImagePayload {
+            data: Arc::new(data),
+            original_height: self.height as usize,
+            original_width: self.width as usize,
+            height: dst_h as usize,
+            width: dst_w as usize,
+            channels: channels as i8,
+            bit_depth,
+            is_encoded: false,
+        }))
+    }
+
     pub(super) fn decode(self, bytes: &[u8]) -> ImageResult<DynamicImage> {
         DynamicImage::from_decoder(ZarrPixels { spec: self, bytes })
+    }
+}
+
+fn interleave_plane(
+    plane: &[u8],
+    dst: &mut [u8],
+    channel: usize,
+    pixel_bytes: usize,
+    channel_bytes: usize,
+) {
+    let offset = channel * channel_bytes;
+    for (value, pixel) in plane
+        .chunks_exact(channel_bytes)
+        .zip(dst.chunks_exact_mut(pixel_bytes))
+    {
+        pixel[offset..offset + channel_bytes].copy_from_slice(value);
     }
 }
 
@@ -90,13 +215,7 @@ impl ImageDecoder for ZarrPixels<'_> {
             let pixel_bytes = usize::from(self.spec.color.bytes_per_pixel());
             let channel_bytes = pixel_bytes / channels;
             for (c, plane) in self.bytes.chunks_exact(dst.len() / channels).enumerate() {
-                let offset = c * channel_bytes;
-                for (value, pixel) in plane
-                    .chunks_exact(channel_bytes)
-                    .zip(dst.chunks_exact_mut(pixel_bytes))
-                {
-                    pixel[offset..offset + channel_bytes].copy_from_slice(value);
-                }
+                interleave_plane(plane, dst, c, pixel_bytes, channel_bytes);
             }
         }
         Ok(())
@@ -104,5 +223,102 @@ impl ImageDecoder for ZarrPixels<'_> {
 
     fn read_image_boxed(self: Box<Self>, dst: &mut [u8]) -> ImageResult<()> {
         self.read_image(dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_processing::{EncodeFormat, ImageTransformConfig};
+
+    fn square_transform(size: u32) -> Option<ARAwareTransform> {
+        Some(
+            ImageTransformConfig {
+                crop_and_resize: true,
+                default_image_size: size,
+                downsampling_ratio: 1,
+                min_aspect_ratio: 1.0,
+                max_aspect_ratio: 1.0,
+                pre_encode_images: false,
+                image_to_rgb8: false,
+                encode_format: EncodeFormat::default(),
+                jpeg_quality: 92,
+            }
+            .get_ar_aware_transform(),
+        )
+    }
+
+    #[tokio::test]
+    async fn planar_chw_u16_fast_path_matches_dynamic_image_resize() {
+        let (c, h, w) = (3usize, 48usize, 64usize);
+        let mut bytes = Vec::with_capacity(c * h * w * 2);
+        for ch in 0..c {
+            for y in 0..h {
+                for x in 0..w {
+                    let val = ((ch * 10000) + (y * 137) + (x * 53)) as u16;
+                    bytes.extend_from_slice(&val.to_ne_bytes());
+                }
+            }
+        }
+        let spec =
+            ImageSpec::new(ImageLayout::Chw, &[c as u64, h as u64, w as u64], "uint16").unwrap();
+        let tfm = square_transform(24);
+        let enc = ImageEncoding::default();
+
+        let fast = spec.to_payload(bytes.clone(), &tfm, enc).await.unwrap();
+        let reference = image_to_payload(spec.decode(&bytes).unwrap(), &tfm, &String::new(), enc)
+            .await
+            .unwrap();
+
+        assert_eq!(fast.width, reference.width);
+        assert_eq!(fast.height, reference.height);
+        assert_eq!(fast.original_width, reference.original_width);
+        assert_eq!(fast.original_height, reference.original_height);
+        assert_eq!(fast.channels, reference.channels);
+        assert_eq!(fast.bit_depth, reference.bit_depth);
+        assert_eq!(fast.data.as_slice(), reference.data.as_slice());
+    }
+
+    #[tokio::test]
+    async fn planar_chw_and_hwc_4ch_u16_resize_independently_of_channel_3() {
+        let (c, h, w) = (4usize, 48usize, 64usize);
+        let mut chw = Vec::with_capacity(c * h * w * 2);
+        let mut hwc = vec![0u8; c * h * w * 2];
+        for ch in 0..c {
+            for y in 0..h {
+                for x in 0..w {
+                    // Zero channel 3 to verify channels 0..3 are not alpha-premultiplied.
+                    let val = if ch == 3 {
+                        0u16
+                    } else {
+                        ((ch + 1) * 8000 + y * 97 + x * 41) as u16
+                    };
+                    let ne = val.to_ne_bytes();
+                    chw.extend_from_slice(&ne);
+                    let dst = ((y * w + x) * c + ch) * 2;
+                    hwc[dst..dst + 2].copy_from_slice(&ne);
+                }
+            }
+        }
+        let tfm = square_transform(24);
+        let enc = ImageEncoding::default();
+        let chw_spec =
+            ImageSpec::new(ImageLayout::Chw, &[c as u64, h as u64, w as u64], "uint16").unwrap();
+        let hwc_spec =
+            ImageSpec::new(ImageLayout::Hwc, &[h as u64, w as u64, c as u64], "uint16").unwrap();
+
+        let from_chw = chw_spec.to_payload(chw, &tfm, enc).await.unwrap();
+        let from_hwc = hwc_spec.to_payload(hwc, &tfm, enc).await.unwrap();
+
+        assert_eq!(from_chw.data.as_slice(), from_hwc.data.as_slice());
+        let ch0_max = from_chw
+            .data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|px| u16::from_ne_bytes([px[0], px[1]]))
+            .max()
+            .unwrap();
+        assert!(ch0_max > 0);
     }
 }
