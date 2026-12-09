@@ -50,13 +50,13 @@ async fn each_pass_refreshes_metadata_and_only_valid_payloads_are_cached() {
             };
             ResponseTemplate::new(200).set_body_bytes(bytes)
         })
-        .expect(4)
+        .expect(3)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/latent"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1, 2, 3]))
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
 

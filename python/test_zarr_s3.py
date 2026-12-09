@@ -214,7 +214,7 @@ def test_fork_after_cached_pass(tmp_path, s3_store):
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
     assert reader.get_sample(timeout=10) is not None
     assert reader.get_sample(timeout=10) is None
-    assert list(cache_dir.iterdir()) == []
+    assert not any(p.name.startswith(".tmp-") for p in cache_dir.iterdir())
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
@@ -259,4 +259,4 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
         check=True,
         timeout=20,
     )
-    assert list(cache_dir.iterdir()) == []
+    assert not any(p.name.startswith(".tmp-") for p in cache_dir.iterdir())

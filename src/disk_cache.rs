@@ -1,14 +1,19 @@
-//! A client-owned, byte-bounded cache for immutable objects.
+//! A byte-bounded, content-addressed disk cache for immutable objects.
+//!
+//! Entries are keyed by the SHA-256 of their full cache key and published via
+//! atomic rename from a unique temporary file, so multiple ranks or clients can
+//! safely share the same `cache_dir`.
 use bytes::Bytes;
 use lru::LruCache;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use tempfile::tempfile_in;
+use tempfile::{Builder as TempBuilder, NamedTempFile};
 
 /// Cache settings live beside the source's existing JSON fields.
 #[derive(Deserialize)]
@@ -75,9 +80,18 @@ pub(crate) struct DiskCache {
 struct Index {
     pending: HashMap<String, Bytes>,
     pending_bytes: usize,
-    files: LruCache<String, (Arc<fs::File>, usize)>,
+    files: LruCache<String, usize>,
     bytes: usize,
     reserved: usize,
+}
+
+fn cache_path(dir: &Path, key: &str) -> PathBuf {
+    let digest = openssl::sha::sha256(key.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    dir.join(&hex[..2]).join(&hex)
 }
 
 impl DiskCache {
@@ -107,29 +121,42 @@ impl DiskCache {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<Bytes> {
-        let mut index = self.index.lock().unwrap();
-        if let Some(bytes) = index.pending.get(key) {
-            return Some(bytes.clone());
+        let expected_size = {
+            let mut index = self.index.lock().unwrap();
+            if let Some(bytes) = index.pending.get(key) {
+                return Some(bytes.clone());
+            }
+            index.files.get(key).copied()
+        };
+        let path = cache_path(&self.dir, key);
+        let bytes = fs::read(&path).ok()?;
+        if bytes.is_empty() || expected_size.is_some_and(|expected| bytes.len() != expected) {
+            self.remove_file(key);
+            return None;
         }
-        let (file, size) = index.files.get(key)?;
-        let size = *size;
-        let mut file = CachedReader::new(file.clone());
-        drop(index);
-        let mut bytes = Vec::with_capacity(size);
-        (file.read_to_end(&mut bytes).ok()? == size).then(|| bytes.into())
+        Some(bytes.into())
     }
 
     pub(crate) fn open_file(&self, key: &str) -> Option<CachedReader> {
-        let mut index = self.index.lock().unwrap();
-        let (file, size) = index.files.get(key)?;
-        (file.metadata().ok()?.len() == *size as u64).then(|| CachedReader::new(file.clone()))
+        let expected_size = self.index.lock().unwrap().files.get(key).copied();
+        let path = cache_path(&self.dir, key);
+        let file = fs::File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len == 0 || expected_size.is_some_and(|expected| len != expected as u64) {
+            self.remove_file(key);
+            return None;
+        }
+        Some(CachedReader::new(Arc::new(file)))
     }
 
     pub(crate) fn remove_file(&self, key: &str) {
-        let mut index = self.index.lock().unwrap();
-        if let Some((_, size)) = index.files.pop(key) {
-            index.bytes -= size;
+        {
+            let mut index = self.index.lock().unwrap();
+            if let Some(size) = index.files.pop(key) {
+                index.bytes -= size;
+            }
         }
+        let _ = fs::remove_file(cache_path(&self.dir, key));
     }
 
     pub(crate) fn stage(&self, length: Option<u64>) -> Option<CacheFile> {
@@ -185,7 +212,8 @@ impl Read for CachedReader {
 
 /// A download becomes visible only after its consumer validates and publishes it.
 pub(crate) struct CacheFile {
-    file: Option<fs::File>,
+    dir: PathBuf,
+    file: Option<NamedTempFile>,
     index: Arc<Mutex<Index>>,
     max_bytes: usize,
     size: usize,
@@ -200,25 +228,32 @@ impl CacheFile {
         length: usize,
         evict: bool,
     ) -> io::Result<Option<Self>> {
-        let mut cache = index.lock().unwrap();
-        let space = max_bytes - cache.reserved;
-        if length > space || (!evict && length.max(1) > space - cache.bytes) {
-            return Ok(None);
+        let mut evicted_paths = Vec::new();
+        {
+            let mut cache = index.lock().unwrap();
+            let space = max_bytes - cache.reserved;
+            if length > space || (!evict && length.max(1) > space - cache.bytes) {
+                return Ok(None);
+            }
+            while cache.bytes > space - length {
+                let (evicted_key, evicted_size) = cache.files.pop_lru().unwrap();
+                cache.bytes -= evicted_size;
+                evicted_paths.push(cache_path(dir, &evicted_key));
+            }
+            cache.reserved += length;
         }
-        while cache.bytes > space - length {
-            let (_, (_, size)) = cache.files.pop_lru().unwrap();
-            cache.bytes -= size;
+        for path in evicted_paths {
+            let _ = fs::remove_file(path);
         }
-        cache.reserved += length;
-        drop(cache);
         let mut stage = Self {
+            dir: dir.to_owned(),
             file: None,
             index,
             max_bytes,
             size: 0,
             reserved: length,
         };
-        stage.file = Some(tempfile_in(dir)?);
+        stage.file = Some(TempBuilder::new().prefix(".tmp-").tempfile_in(dir)?);
         Ok(Some(stage))
     }
 
@@ -235,7 +270,7 @@ impl CacheFile {
             index.reserved += extra;
             self.reserved = size;
         }
-        self.file.as_mut().unwrap().write_all(bytes)?;
+        self.file.as_mut().unwrap().as_file_mut().write_all(bytes)?;
         self.size = size;
         Ok(true)
     }
@@ -244,9 +279,26 @@ impl CacheFile {
         if self.size == 0 {
             return;
         }
+        let path = cache_path(&self.dir, &key);
+        if let Some(parent) = path.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                log::warn!(
+                    "could not create cache bucket {}: {error}",
+                    parent.display()
+                );
+                return;
+            }
+        }
+        let temp = self.file.take().unwrap();
+        if let Err(error) = temp.persist(&path) {
+            log::warn!(
+                "could not publish disk cache entry {}: {error}",
+                path.display()
+            );
+            return;
+        }
         let mut index = self.index.lock().unwrap();
-        let file = Arc::new(self.file.take().unwrap());
-        if let Some((_, old_size)) = index.files.put(key, (file, self.size)) {
+        if let Some(old_size) = index.files.put(key, self.size) {
             index.bytes -= old_size;
         }
         index.bytes += self.size;
@@ -303,7 +355,14 @@ mod tests {
         assert!(second.append(b"12345").unwrap());
         second.publish("shard".into());
         assert_eq!(cache.get("shard").unwrap(), &b"12345"[..]);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        assert!(cache_path(dir.path(), "shard").is_file());
+        // Cancelled staging files are removed on drop; no .tmp-* files remain.
+        assert!(dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
     }
 
     #[test]
@@ -350,13 +409,44 @@ mod tests {
         assert_eq!(cache.get("c").unwrap(), &b"ccc"[..]);
         assert_eq!(cache.index.lock().unwrap().bytes, 5);
 
-        {
-            let index = cache.index.lock().unwrap();
-            let (file, _) = index.files.peek("a").unwrap();
-            file.set_len(1).unwrap();
-        }
+        fs::OpenOptions::new()
+            .write(true)
+            .open(cache_path(dir.path(), "a"))
+            .unwrap()
+            .set_len(1)
+            .unwrap();
         assert!(cache.get("a").is_none());
         insert("a", b"aa");
         assert_eq!(cache.get("a").unwrap(), &b"aa"[..]);
+    }
+
+    #[test]
+    fn separate_clients_share_cached_entries_across_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let rank0 = DiskCache::new("s3://bucket/store", dir.path(), 64).unwrap();
+        let rank1 = DiskCache::new("s3://bucket/store", dir.path(), 64).unwrap();
+
+        let key = "s3://bucket/store/hpa_0001.ome.zarr/0/c/0/0/0";
+        rank0.insert(key, Bytes::from_static(b"payload-from-rank0"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rank0.index.lock().unwrap().pending.is_empty() {
+            assert!(Instant::now() < deadline, "cache writer stalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Rank 1 hits the shared on-disk file without needing an entry in its own LRU.
+        assert_eq!(rank1.get(key).unwrap(), &b"payload-from-rank0"[..]);
+        let mut reader = rank1.open_file(key).unwrap();
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"payload-from-rank0");
+
+        // Concurrent overwrite of the same key from another rank stays atomic and intact.
+        rank1.insert(key, Bytes::from_static(b"payload-from-rank0"));
+        while !rank1.index.lock().unwrap().pending.is_empty() {
+            assert!(Instant::now() < deadline, "cache writer stalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rank0.get(key).unwrap(), &b"payload-from-rank0"[..]);
     }
 }

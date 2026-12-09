@@ -76,11 +76,16 @@ async fn reads_zarr_slices_from_an_s3_prefix() {
     assert_slices(&reader);
     s3.reset().await;
 
-    // A new client must consult S3 even while another client has the same array cached.
+    // A separate client sharing cache_dir reuses the cached metadata and chunks.
     let fresh = DatagoClient::new(config.to_string());
-    assert!(fresh
-        .try_get_sample_timeout(Duration::from_secs(5))
-        .is_err());
+    assert_slices(&fresh);
+    let fresh_requests = s3.received_requests().await.unwrap();
+    assert!(fresh_requests
+        .iter()
+        .any(|r| r.url.path().ends_with("/1.0")));
+    assert!(fresh_requests
+        .iter()
+        .all(|r| !r.url.path().ends_with("/0.0") && !r.url.path().ends_with("/.zarray")));
     drop(fresh);
     s3.reset().await;
     reader.start();
