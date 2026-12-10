@@ -283,3 +283,76 @@ def test_collection_as_rgb_images_skips_incompatible_stores(tmp_path):
         np.asarray(sample["image"]), np.repeat(gray[..., None], 3, axis=2)
     )
     assert reader.get_sample(timeout=10) is None
+
+
+def test_zarr_pyramidal_rescale_and_tile_std_gate(tmp_path):
+    store = tmp_path / "fov.ome.zarr"
+    arr = zarr.create_array(
+        store=str(store),
+        name="0",
+        shape=(4, 64, 64),
+        chunks=(4, 64, 64),
+        dtype="uint16",
+    )
+    data = np.zeros((4, 64, 64), dtype=np.uint16)
+    # High-contrast checkerboard in top-left 16x16 tile only.
+    yy, xx = np.indices((16, 16))
+    data[0, :16, :16] = np.where((xx + yy) % 2 == 0, 60000, 0)
+    arr[:] = data
+
+    # Default multicrop_min_tile_std (-1.0) emits 1 full + 4 mid (32->16) + 16 native (16) = 21.
+    cfg = {
+        "source_type": "zarr",
+        "source_config": {"store": str(store), "array": "0", "whole_array": True},
+        "image_config": {"pyramidal_rescale": {"img_size": 16}},
+        "image_format": "numpy",
+        "samples_buffer_size": 32,
+        "limit": 100,
+    }
+    reader = DatagoClient(json.dumps(cfg))
+    samples = []
+    while (sample := reader.get_sample_auto_convert(timeout=10)) is not None:
+        samples.append(sample)
+    assert len(samples) == 21
+    assert samples[0]["id"].endswith("#full")
+    for s in samples:
+        assert s["image"].shape == (16, 16, 4)
+        assert s["image"].dtype == np.uint16
+
+    # With multicrop_min_tile_std=0.05, barren tiles are dropped (full + 1 mid + 1 native = 3).
+    cfg["image_config"]["pyramidal_rescale"]["multicrop_min_tile_std"] = 0.05
+    gated = DatagoClient(json.dumps(cfg))
+    gated_ids = []
+    while (sample := gated.get_sample_auto_convert(timeout=10)) is not None:
+        gated_ids.append(sample["id"].split("#", 1)[1])
+    assert gated_ids == ["full", "s32_r0_c0", "s16_r0_c0"]
+
+    # Invalid configs are rejected.
+    bad_zero = DatagoClient(
+        json.dumps(
+            {
+                **cfg,
+                "image_config": {"pyramidal_rescale": {"img_size": 0}},
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="img_size"):
+        bad_zero.start()
+
+    bad_both = DatagoClient(
+        json.dumps(
+            {
+                **cfg,
+                "image_config": {
+                    "crop_and_resize": True,
+                    "default_image_size": 16,
+                    "downsampling_ratio": 1,
+                    "min_aspect_ratio": 1.0,
+                    "max_aspect_ratio": 1.0,
+                    "pyramidal_rescale": {"img_size": 16},
+                },
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        bad_both.start()

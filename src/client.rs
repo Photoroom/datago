@@ -2,7 +2,7 @@ use crate::error::DatagoError;
 use crate::generator_files::FileSource;
 use crate::generator_http::DbSource;
 use crate::generator_wds::WebDatasetSource;
-use crate::image_processing::{ARAwareTransform, ImageEncoding};
+use crate::image_processing::{ARAwareTransform, ImageEncoding, PyramidalRescaleConfig};
 use crate::pipeline::PipelineControl;
 use crate::source::{self, Source, SourceContext};
 use crate::structs::{DatagoClientConfig, ImageFormat, Sample, SourceType};
@@ -62,6 +62,7 @@ pub struct DatagoClient {
 
     // Sample processing
     pub image_transform: Option<ARAwareTransform>,
+    pub pyramidal_rescale: Option<PyramidalRescaleConfig>,
     pub encode_images: bool,
     pub img_to_rgb8: bool,
     pub encode_format: crate::image_processing::EncodeFormat,
@@ -107,6 +108,7 @@ impl DatagoClient {
         match DatagoClientConfig::parse(&str_config) {
             Ok(config) => {
                 let mut image_transform: Option<ARAwareTransform> = None;
+                let mut pyramidal_rescale: Option<PyramidalRescaleConfig> = None;
                 let mut encode_images = false;
                 let mut img_to_rgb8 = false;
                 let mut encode_format = crate::image_processing::EncodeFormat::default();
@@ -116,6 +118,7 @@ impl DatagoClient {
                     if image_config.crop_and_resize {
                         image_transform = Some(image_config.get_ar_aware_transform());
                     }
+                    pyramidal_rescale = image_config.pyramidal_rescale;
                     encode_images = image_config.pre_encode_images;
                     img_to_rgb8 = image_config.image_to_rgb8;
                     encode_format = image_config.encode_format;
@@ -129,6 +132,7 @@ impl DatagoClient {
                     limit: config.limit,
                     max_connections: 128,
                     image_transform,
+                    pyramidal_rescale,
                     encode_images,
                     img_to_rgb8,
                     encode_format,
@@ -146,6 +150,7 @@ impl DatagoClient {
                 limit: 0,
                 max_connections: 0,
                 image_transform: None,
+                pyramidal_rescale: None,
                 encode_images: false,
                 img_to_rgb8: false,
                 encode_format: crate::image_processing::EncodeFormat::default(),
@@ -239,6 +244,7 @@ impl DatagoClient {
         }
         let context = SourceContext {
             image_transform: Arc::new(self.image_transform.clone()),
+            pyramidal_rescale: self.pyramidal_rescale,
             encoding: ImageEncoding {
                 encode_images: self.encode_images,
                 img_to_rgb8: self.img_to_rgb8,
@@ -873,7 +879,8 @@ mod tests {
             pre_encode_images: false,
             image_to_rgb8: false,
             encode_format: crate::image_processing::EncodeFormat::default(),
-            jpeg_quality: 92
+            jpeg_quality: 92,
+            pyramidal_rescale: None,
         });
 
         let client = DatagoClient::new(config.to_string());
@@ -907,7 +914,8 @@ mod tests {
             pre_encode_images: true, // new part being tested
             image_to_rgb8: false,
             encode_format: crate::image_processing::EncodeFormat::default(),
-            jpeg_quality: 92
+            jpeg_quality: 92,
+            pyramidal_rescale: None,
         });
 
         let client = DatagoClient::new(config.to_string());
