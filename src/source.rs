@@ -17,7 +17,7 @@
 //! `config.rs`, and dispatch that variant to `launch` in `client.rs`.
 
 use crate::error::DatagoError;
-use crate::image_processing::{ARAwareTransform, ImageEncoding};
+use crate::image_processing::{ARAwareTransform, ImageEncoding, PyramidalRescaleConfig};
 use crate::pipeline::PipelineControl;
 use crate::structs::{DatagoEngine, Sample};
 use crate::worker_utils::{max_tasks_from_env, run_worker};
@@ -35,6 +35,7 @@ pub(crate) enum LoadError {
 /// What the client configuration hands to every source.
 pub(crate) struct SourceContext {
     pub image_transform: Arc<Option<ARAwareTransform>>,
+    pub pyramidal_rescale: Option<PyramidalRescaleConfig>,
     pub encoding: ImageEncoding,
     pub max_connections: usize,
 }
@@ -72,6 +73,15 @@ pub(crate) trait Source<C = SourceContext>: Send + Sync + Sized + 'static {
 
     /// Skipped samples do not count toward the limit. A fatal error ends the pass.
     fn load(&self, item: Self::Item) -> impl Future<Output = Result<Sample, LoadError>> + Send;
+
+    /// Load one or more samples from a single enumerated item. Sources that expand
+    /// one item into multiple samples (e.g. pyramidal tiling) override this.
+    fn load_many(
+        &self,
+        item: Self::Item,
+    ) -> impl Future<Output = Result<Vec<Sample>, LoadError>> + Send {
+        async move { self.load(item).await.map(|sample| vec![sample]) }
+    }
 
     /// How many `load` calls may be in flight at once.
     fn max_tasks(&self) -> usize {
@@ -172,7 +182,7 @@ fn start_engine<S: Source<C>, C>(
                 cancel,
                 move |item| {
                     let source = source.clone();
-                    async move { source.load(item).await }
+                    async move { source.load_many(item).await }
                 },
             ))?;
             debug!(
@@ -286,6 +296,7 @@ mod tests {
     fn context() -> SourceContext {
         SourceContext {
             image_transform: Arc::new(None),
+            pyramidal_rescale: None,
             encoding: ImageEncoding::default(),
             max_connections: 1,
         }
