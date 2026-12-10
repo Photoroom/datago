@@ -54,6 +54,9 @@ impl Default for ImageEncoding {
     }
 }
 
+/// Expand each image into multi-scale tiles (`#full`, intermediate power-of-two
+/// scales, and native `img_size` tiles). Note that client `limit` counts emitted
+/// tiles rather than source items.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PyramidalRescaleConfig {
     pub img_size: u32,

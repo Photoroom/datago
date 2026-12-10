@@ -304,7 +304,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             SampleData::Image(spec, bytes) => {
                 if let Some(pyramid) = self.reader.pyramidal_rescale {
                     let payloads = spec
-                        .to_pyramidal_payloads(&bytes, pyramid, self.reader.encoding, &id)
+                        .to_pyramidal_payloads(bytes, pyramid, self.reader.encoding, id.clone())
                         .await
                         .map_err(|e| {
                             log::warn!("skipping Zarr image {id}: {e}");
@@ -871,6 +871,22 @@ impl AsyncReadableStorageTraits for AsyncCachedStore {
     }
 }
 
+// Only unrecoverable auth/bucket/config errors should abort a multi-store pass;
+// transient per-key timeouts or 5xx responses downgrade to LoadError::Skip.
+fn is_fatal_s3_error(error: &StorageError) -> bool {
+    let msg = error.to_string();
+    msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("AccessDenied")
+        || msg.contains("Unauthenticated")
+        || msg.contains("PermissionDenied")
+        || msg.contains("NoSuchBucket")
+        || msg.contains("InvalidAccessKeyId")
+        || msg.contains("SignatureDoesNotMatch")
+        || msg.contains("ExpiredToken")
+        || msg.contains("Missing ")
+}
+
 struct AsyncS3ReadMonitor {
     context: String,
     store: AsyncReadableStorage,
@@ -879,8 +895,10 @@ struct AsyncS3ReadMonitor {
 
 impl AsyncS3ReadMonitor {
     fn record(&self, error: &StorageError) {
-        self.failure
-            .get_or_init(|| format!("{}: {error}", self.context));
+        if is_fatal_s3_error(error) {
+            self.failure
+                .get_or_init(|| format!("{}: {error}", self.context));
+        }
     }
 }
 
@@ -906,7 +924,9 @@ impl AsyncReadableStorageTraits for AsyncS3ReadMonitor {
             bytes
                 .map(move |part| {
                     part.inspect_err(|e| {
-                        failure.get_or_init(|| format!("{context}: {e}"));
+                        if is_fatal_s3_error(e) {
+                            failure.get_or_init(|| format!("{context}: {e}"));
+                        }
                     })
                 })
                 .boxed()

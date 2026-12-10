@@ -77,6 +77,9 @@ pub(crate) struct DiskCache {
     writes: mpsc::SyncSender<(String, Bytes)>,
 }
 
+/// Cap write-behind heap buffering per process so large disk quotas do not pin RAM.
+const MAX_PENDING_BYTES: usize = 256 << 20;
+
 struct Index {
     pending: HashMap<String, Bytes>,
     pending_bytes: usize,
@@ -168,11 +171,12 @@ impl DiskCache {
 
     pub(crate) fn insert(&self, key: &str, bytes: Bytes) {
         let size = bytes.len();
-        if size == 0 || size > self.max_bytes {
+        let pending_limit = self.max_bytes.min(MAX_PENDING_BYTES);
+        if size == 0 || size > pending_limit {
             return;
         }
         let mut index = self.index.lock().unwrap();
-        if index.pending.contains_key(key) || index.pending_bytes > self.max_bytes - size {
+        if index.pending.contains_key(key) || index.pending_bytes > pending_limit - size {
             return;
         }
         index.pending_bytes += size;

@@ -289,3 +289,36 @@ async fn incomplete_s3_credentials_fail_collection_passes() {
         assert!(error.contains("Missing SecretAccessKey"), "{error}");
     }
 }
+
+#[tokio::test]
+async fn transient_child_s3_error_skips_store_instead_of_failing_pass() {
+    let (_env, s3) = mock_s3().await;
+    // Keep object_store retries instant so a 503 fails quickly in tests.
+    std::env::set_var("AWS_MAX_RETRIES", "1");
+    std::env::set_var("AWS_RETRY_MAX_TIMEOUT", "2s");
+    mount_image(&s3, "/bucket/good.zarr", &[1, 2, 3]).await;
+    let metadata = json!({
+        "zarr_format": 2, "shape": [1, 3], "chunks": [1, 3],
+        "dtype": "|u1", "compressor": null, "fill_value": 0, "order": "C", "filters": null
+    });
+    mount_object(
+        &s3,
+        "/bucket/flaky.zarr/0/.zarray",
+        metadata.to_string().into_bytes(),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/bucket/flaky.zarr/0/0.0"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&s3)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("stores.txt");
+    std::fs::write(&manifest, "s3://bucket/flaky.zarr\ns3://bucket/good.zarr\n").unwrap();
+    let reader = multi_reader(json!({"store": manifest, "whole_array": true}));
+    assert_eq!(
+        images(&reader),
+        [("s3://bucket/good.zarr/0".into(), vec![1, 2, 3])]
+    );
+}

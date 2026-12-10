@@ -65,11 +65,39 @@ impl ImageSpec {
 
     pub(super) async fn to_pyramidal_payloads(
         self,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         pyramid: PyramidalRescaleConfig,
         encoding: ImageEncoding,
-        base_id: &str,
+        base_id: String,
     ) -> ImageResult<Vec<(String, ImagePayload)>> {
+        // Run CPU-heavy Lanczos3 resizes and tile std scans on Tokio's blocking pool
+        // so async worker threads stay free to poll in-flight S3 I/O futures.
+        let raw_tiles = tokio::task::spawn_blocking(move || {
+            self.build_pyramidal_raw_tiles(&bytes, pyramid, &base_id)
+        })
+        .await
+        .map_err(|e| {
+            ImageError::IoError(std::io::Error::other(format!("pyramidal task: {e}")))
+        })??;
+
+        let channels = usize::from(self.color.channel_count());
+        let bit_depth = usize::from(self.color.bits_per_pixel()) / channels;
+        let mut results = Vec::with_capacity(raw_tiles.len());
+        for (tile_id, data) in raw_tiles {
+            let payload = self
+                .finish_pyramidal_payload(data, pyramid.img_size, channels, bit_depth, encoding)
+                .await?;
+            results.push((tile_id, payload));
+        }
+        Ok(results)
+    }
+
+    fn build_pyramidal_raw_tiles(
+        self,
+        bytes: &[u8],
+        pyramid: PyramidalRescaleConfig,
+        base_id: &str,
+    ) -> ImageResult<Vec<(String, Vec<u8>)>> {
         let img_size = pyramid.img_size;
         if self.width < img_size || self.height < img_size {
             return Err(ImageError::IoError(std::io::Error::other(format!(
@@ -92,12 +120,11 @@ impl ImageSpec {
 
         let (pixel_type, plane_pixel_type) = self.fast_resize_types().ok_or_else(|| {
             ImageError::IoError(std::io::Error::other(format!(
-                "pyramidal_rescale requires uint8 or uint16 pixels, got {:?}",
+                "pyramidal_rescale requires uint8, uint16, or float32 pixels, got {:?}",
                 self.color
             )))
         })?;
         let channels = usize::from(self.color.channel_count());
-        let bit_depth = usize::from(self.color.bits_per_pixel()) / channels;
         let mut resizer = fr::Resizer::new();
         let mut dst_plane = (channels > 1 && matches!(self.layout, ImageLayout::Chw))
             .then(|| fr::images::Image::new(img_size, img_size, plane_pixel_type));
@@ -115,10 +142,7 @@ impl ImageSpec {
                 &mut resizer,
                 dst_plane.as_mut(),
             )?;
-            let payload = self
-                .finish_pyramidal_payload(data, img_size, channels, bit_depth, encoding)
-                .await?;
-            results.push((format!("{base_id}#full"), payload));
+            results.push((format!("{base_id}#full"), data));
         }
 
         // Collect power-of-two tile sizes from img_size up to min(width, height).
@@ -174,10 +198,7 @@ impl ImageSpec {
                             dst_plane.as_mut(),
                         )?
                     };
-                    let payload = self
-                        .finish_pyramidal_payload(data, img_size, channels, bit_depth, encoding)
-                        .await?;
-                    results.push((format!("{base_id}#s{tile_size}_r{iy}_c{ix}"), payload));
+                    results.push((format!("{base_id}#s{tile_size}_r{iy}_c{ix}"), data));
                 }
             }
         }
@@ -194,6 +215,8 @@ impl ImageSpec {
             ColorType::La16 => Some((fr::PixelType::U16x2, fr::PixelType::U16)),
             ColorType::Rgb16 => Some((fr::PixelType::U16x3, fr::PixelType::U16)),
             ColorType::Rgba16 => Some((fr::PixelType::U16x4, fr::PixelType::U16)),
+            ColorType::Rgb32F => Some((fr::PixelType::F32x3, fr::PixelType::F32)),
+            ColorType::Rgba32F => Some((fr::PixelType::F32x4, fr::PixelType::F32)),
             _ => None,
         }
     }
@@ -382,14 +405,25 @@ impl ImageSpec {
     pub(super) async fn to_payload(
         self,
         bytes: Vec<u8>,
-        transform: &Option<ARAwareTransform>,
+        transform: &Arc<Option<ARAwareTransform>>,
         encoding: ImageEncoding,
     ) -> ImageResult<ImagePayload> {
-        if let Some(result) = self.try_raw_payload(&bytes, transform.as_ref(), encoding) {
-            return result;
+        let tfm = transform.clone();
+        let raw_attempt = tokio::task::spawn_blocking(move || {
+            match self.try_raw_payload(&bytes, tfm.as_ref().as_ref(), encoding) {
+                Some(result) => Ok(result),
+                None => Err(bytes),
+            }
+        })
+        .await
+        .map_err(|e| ImageError::IoError(std::io::Error::other(format!("resize task: {e}"))))?;
+        match raw_attempt {
+            Ok(result) => result,
+            Err(bytes) => {
+                let image = self.decode(&bytes)?;
+                image_to_payload(image, transform, &String::new(), encoding).await
+            }
         }
-        let image = self.decode(&bytes)?;
-        image_to_payload(image, transform, &String::new(), encoding).await
     }
 
     // Resize raw U8/U16 buffers directly into ImagePayload without an intermediate
@@ -580,7 +614,7 @@ mod tests {
         }
         let spec =
             ImageSpec::new(ImageLayout::Chw, &[c as u64, h as u64, w as u64], "uint16").unwrap();
-        let tfm = square_transform(24);
+        let tfm = Arc::new(square_transform(24));
         let enc = ImageEncoding::default();
 
         let fast = spec.to_payload(bytes.clone(), &tfm, enc).await.unwrap();
@@ -618,7 +652,7 @@ mod tests {
                 }
             }
         }
-        let tfm = square_transform(24);
+        let tfm = Arc::new(square_transform(24));
         let enc = ImageEncoding::default();
         let chw_spec =
             ImageSpec::new(ImageLayout::Chw, &[c as u64, h as u64, w as u64], "uint16").unwrap();
@@ -661,7 +695,7 @@ mod tests {
             multicrop_min_tile_std: -1.0,
         };
         let out = spec
-            .to_pyramidal_payloads(&bytes, pyramid, ImageEncoding::default(), "fov0")
+            .to_pyramidal_payloads(bytes, pyramid, ImageEncoding::default(), "fov0".into())
             .await
             .unwrap();
         assert_eq!(out.len(), 21);
@@ -701,7 +735,7 @@ mod tests {
             multicrop_min_tile_std: 0.05,
         };
         let out = spec
-            .to_pyramidal_payloads(&bytes, pyramid, ImageEncoding::default(), "fov1")
+            .to_pyramidal_payloads(bytes, pyramid, ImageEncoding::default(), "fov1".into())
             .await
             .unwrap();
         let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
@@ -718,7 +752,7 @@ mod tests {
             multicrop_min_tile_std: -1.0,
         };
         let out = spec
-            .to_pyramidal_payloads(&bytes, pyramid, ImageEncoding::default(), "exact")
+            .to_pyramidal_payloads(bytes, pyramid, ImageEncoding::default(), "exact".into())
             .await
             .unwrap();
         assert_eq!(out.len(), 1);
@@ -727,12 +761,53 @@ mod tests {
         let small = ImageSpec::new(ImageLayout::Chw, &[2, 8, 16], "uint8").unwrap();
         let err = small
             .to_pyramidal_payloads(
-                &vec![0u8; 2 * 8 * 16],
+                vec![0u8; 2 * 8 * 16],
                 pyramid,
                 ImageEncoding::default(),
-                "sm",
+                "sm".into(),
             )
             .await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn pyramidal_rescale_supports_float32_3ch_and_4ch() {
+        for channels in [3usize, 4usize] {
+            let (h, w) = (32usize, 32usize);
+            let mut bytes = Vec::with_capacity(channels * h * w * 4);
+            for ch in 0..channels {
+                for y in 0..h {
+                    for x in 0..w {
+                        let val = if (x + y) % 2 == 0 {
+                            (ch + 1) as f32 * 0.25
+                        } else {
+                            0.0_f32
+                        };
+                        bytes.extend_from_slice(&val.to_ne_bytes());
+                    }
+                }
+            }
+            let spec = ImageSpec::new(
+                ImageLayout::Chw,
+                &[channels as u64, h as u64, w as u64],
+                "float32",
+            )
+            .unwrap();
+            let pyramid = PyramidalRescaleConfig {
+                img_size: 16,
+                multicrop_min_tile_std: 0.05,
+            };
+            let out = spec
+                .to_pyramidal_payloads(bytes, pyramid, ImageEncoding::default(), "f32fov".into())
+                .await
+                .unwrap();
+            // 1 full + 4 native 16x16 tiles = 5 samples.
+            assert_eq!(out.len(), 5);
+            for (_, payload) in &out {
+                assert_eq!((payload.width, payload.height), (16, 16));
+                assert_eq!(payload.channels, channels as i8);
+                assert_eq!(payload.bit_depth, 32);
+            }
+        }
     }
 }
