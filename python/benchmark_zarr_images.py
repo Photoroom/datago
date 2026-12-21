@@ -84,6 +84,7 @@ def datago_pass(root, count, workers, collection, resize, size, consume):
         "limit": count,
     }
     if resize:
+        config["source_config"]["image_layout"] = "chw"
         config["image_config"] = {
             "crop_and_resize": True,
             "default_image_size": size,

@@ -215,7 +215,9 @@ def test_image_transforms_match_file_source(tmp_path, encoding):
             }
         )
     ).get_sample(timeout=10)
-    sample = client(store, "/", image_config=settings).get_sample(timeout=10)
+    sample = client(
+        store, "/", image_layout="chw", image_config=settings
+    ).get_sample(timeout=10)
     assert sample.array is None
     payload = sample.image.get_payload()
     assert (payload.original_width, payload.original_height) == (10, 6)
@@ -236,34 +238,104 @@ def test_zarr_image_layout_after_slicing(tmp_path, layout, dtype, channels):
         whole_array=False,
         image_layout=layout,
         image_format="numpy",
-        image_config={
-            "crop_and_resize": True,
-            "default_image_size": 4,
-            "downsampling_ratio": 2,
-            "min_aspect_ratio": 1.0,
-            "max_aspect_ratio": 1.0,
-        },
     ).get_sample_auto_convert(timeout=10)
     assert "array" not in sample
     np.testing.assert_array_equal(sample["image"], pixels, strict=True)
     assert not sample["image"].flags.writeable
 
 
+def test_zarr_high_bit_depth_resize_and_alpha_to_rgb8(tmp_path):
+    # 6x8 -> 4x4 exercises crop+resize and 16-bit / float32 -> RGB8 scaling + alpha compositing.
+    u16_store = tmp_path / "la16.zarr"
+    la16 = np.zeros((6, 8, 2), dtype="uint16")
+    la16[:, :4, :] = [50_000, 65_535]  # opaque bright gray (~195)
+    la16[:, 4:, :] = [0, 0]  # fully transparent -> gray background (128)
+    zarr.create_array(store=str(u16_store), data=la16.transpose(2, 0, 1).copy())
+
+    f32_store = tmp_path / "rgba32f.zarr"
+    rgba32f = np.zeros((6, 8, 4), dtype="float32")
+    rgba32f[:, :, :3] = [1.0, 0.0, 0.0]
+    rgba32f[:, :, 3] = 0.0  # fully transparent -> gray background (128)
+    zarr.create_array(store=str(f32_store), data=rgba32f.transpose(2, 0, 1).copy())
+
+    cfg = {
+        "crop_and_resize": True,
+        "default_image_size": 4,
+        "downsampling_ratio": 2,
+        "min_aspect_ratio": 1.0,
+        "max_aspect_ratio": 1.0,
+        "image_to_rgb8": True,
+    }
+    u16_sample = client(
+        u16_store, "/", image_layout="chw", image_format="numpy", image_config=cfg
+    ).get_sample_auto_convert(timeout=10)
+    assert u16_sample["image"].shape == (4, 4, 3)
+    assert u16_sample["image"].dtype == np.uint8
+    # Leftmost column is opaque (~195), rightmost column is transparent (~128).
+    assert u16_sample["image"][:, 0, 0].mean() > 170
+    assert np.allclose(u16_sample["image"][:, -1], 128, atol=2)
+
+    f32_sample = client(
+        f32_store, "/", image_layout="chw", image_format="numpy", image_config=cfg
+    ).get_sample_auto_convert(timeout=10)
+    assert f32_sample["image"].shape == (4, 4, 3)
+    assert f32_sample["image"].dtype == np.uint8
+    assert np.all(f32_sample["image"] == 128)
+
+
 @pytest.mark.parametrize(
-    "shape,dtype", [((5, 6, 7), "uint8"), ((3, 5), "int32"), ((0, 5), "uint8")]
+    "shape,dtype", [((4, 8, 8), "float32"), ((5, 6, 7), "uint8"), ((3, 5), "int32"), ((0, 5), "uint8")]
 )
-def test_unsupported_image_remains_a_valid_array(tmp_path, shape, dtype):
+def test_image_mode_is_explicit_opt_in(tmp_path, shape, dtype):
     zarr.create_array(store=str(tmp_path), shape=shape, dtype=dtype)
+    # Without image_layout, image_config does not switch Zarr arrays to image mode.
     sample = client(
-        tmp_path, "/", image_layout="chw", image_config={"crop_and_resize": False}
+        tmp_path,
+        "/",
+        image_config={
+            "crop_and_resize": True,
+            "default_image_size": 4,
+            "downsampling_ratio": 2,
+            "min_aspect_ratio": 1.0,
+            "max_aspect_ratio": 1.0,
+            "image_to_rgb8": True,
+            "pre_encode_images": True,
+        },
     ).get_sample_auto_convert(timeout=10)
     assert sample["image"] is None
     assert sample["array"].shape == shape
-    with pytest.raises(ValueError, match="Zarr image"):
+    if shape != (4, 8, 8):
+        with pytest.raises(ValueError, match="Zarr image"):
+            client(
+                tmp_path,
+                "/",
+                image_layout="chw",
+                image_config={"crop_and_resize": False, "image_to_rgb8": True},
+            ).start()
+
+
+@pytest.mark.parametrize(
+    "shape,dtype,encode_format",
+    [
+        ((3, 4, 4), "uint16", "jpeg"),
+        ((4, 4, 4), "uint8", "jpeg"),
+        ((3, 4, 4), "float32", "png"),
+        ((3, 4, 4), "float32", "jpeg"),
+    ],
+)
+def test_rejected_zarr_image_encoding(tmp_path, shape, dtype, encode_format):
+    zarr.create_array(store=str(tmp_path), shape=shape, dtype=dtype)
+    with pytest.raises(ValueError, match="image_to_rgb8"):
         client(
             tmp_path,
             "/",
-            image_config={"crop_and_resize": False, "image_to_rgb8": True},
+            image_layout="chw",
+            image_config={
+                "crop_and_resize": False,
+                "image_to_rgb8": False,
+                "pre_encode_images": True,
+                "encode_format": encode_format,
+            },
         ).start()
 
 
@@ -273,7 +345,9 @@ def test_collection_as_rgb_images_skips_incompatible_stores(tmp_path):
         group = zarr.open_group(str(tmp_path / f"{name}.zarr"), mode="w")
         group.create_array("0", data=pixels)
     reader = client(
-        tmp_path, image_config={"crop_and_resize": False, "image_to_rgb8": True}
+        tmp_path,
+        image_layout="chw",
+        image_config={"crop_and_resize": False, "image_to_rgb8": True},
     )
     sample = reader.get_sample_auto_convert(timeout=10)
     assert sample["id"] == "good.zarr/0"
@@ -283,3 +357,20 @@ def test_collection_as_rgb_images_skips_incompatible_stores(tmp_path):
         np.asarray(sample["image"]), np.repeat(gray[..., None], 3, axis=2)
     )
     assert reader.get_sample(timeout=10) is None
+
+
+@pytest.mark.parametrize("whole_array", [True, False])
+def test_collection_fails_when_all_stores_incompatible(tmp_path, whole_array):
+    # HWC arrays opened as CHW fail schema validation on every store.
+    shape = (8, 8, 3) if whole_array else (2, 8, 8, 3)
+    for name in ["a", "b"]:
+        group = zarr.open_group(str(tmp_path / f"{name}.zarr"), mode="w")
+        group.create_array("0", shape=shape, dtype="uint8")
+    reader = client(
+        tmp_path,
+        whole_array=whole_array,
+        image_layout="chw",
+        image_config={"crop_and_resize": False, "image_to_rgb8": True},
+    )
+    with pytest.raises(RuntimeError, match="no readable Zarr stores found"):
+        reader.get_sample(timeout=10)

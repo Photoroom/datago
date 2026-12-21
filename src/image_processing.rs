@@ -54,6 +54,37 @@ impl Default for ImageEncoding {
     }
 }
 
+impl ImageEncoding {
+    /// Validate that `color` can be encoded under these settings.
+    pub fn check_color(&self, color: image::ColorType) -> Result<(), String> {
+        if !self.encode_images || self.img_to_rgb8 {
+            return Ok(());
+        }
+        let supported = match self.encode_format {
+            EncodeFormat::Png => matches!(
+                color,
+                image::ColorType::L8
+                    | image::ColorType::La8
+                    | image::ColorType::Rgb8
+                    | image::ColorType::Rgba8
+                    | image::ColorType::L16
+                    | image::ColorType::La16
+                    | image::ColorType::Rgb16
+                    | image::ColorType::Rgba16
+            ),
+            EncodeFormat::Jpeg => matches!(color, image::ColorType::L8 | image::ColorType::Rgb8),
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(format!(
+                "{:?} encoding does not support {color:?} images without image_to_rgb8",
+                self.encode_format
+            ))
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ImageTransformConfig {
     pub crop_and_resize: bool,
@@ -176,14 +207,14 @@ fn image_to_dyn_image(dst_image: &Image) -> image::DynamicImage {
 }
 
 /// Converts a DynamicImage to RGB8 format.
-/// For RGBA images, composites onto a gray (128, 128, 128) background.
+/// For images with an alpha channel, composites onto a gray (128, 128, 128) background.
 /// For other formats (grayscale, etc.), uses default conversion.
 fn convert_to_rgb8(image: image::DynamicImage) -> image::RgbImage {
     match image.color() {
-        image::ColorType::Rgb8 => image.to_rgb8(),
-        image::ColorType::Rgba8 => {
-            // Composite RGBA onto gray background
-            let rgba_img = image.to_rgba8();
+        image::ColorType::Rgb8 => image.into_rgb8(),
+        color if color.has_alpha() => {
+            // Composite alpha-bearing images onto gray background
+            let rgba_img = image.into_rgba8();
             let (width, height) = rgba_img.dimensions();
 
             // Create gray background pixel (fully opaque)
@@ -198,7 +229,7 @@ fn convert_to_rgb8(image: image::DynamicImage) -> image::RgbImage {
         }
         _ => {
             // For grayscale and other formats, use default conversion
-            image.to_rgb8()
+            image.into_rgb8()
         }
     }
 }
@@ -948,5 +979,103 @@ mod tests {
         assert_eq!(pixel[0], 255);
         assert_eq!(pixel[1], 100);
         assert_eq!(pixel[2], 50);
+    }
+
+    #[test]
+    fn test_convert_to_rgb8_all_alpha_formats_composite_on_gray() {
+        let cases: Vec<(&str, image::DynamicImage)> = vec![
+            (
+                "La8",
+                image::DynamicImage::ImageLumaA8(image::ImageBuffer::from_fn(2, 1, |x, _| {
+                    if x == 0 {
+                        image::LumaA([200u8, 255])
+                    } else {
+                        image::LumaA([0u8, 0])
+                    }
+                })),
+            ),
+            (
+                "La16",
+                image::DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(2, 1, |x, _| {
+                    if x == 0 {
+                        image::LumaA([200u16 * 257, u16::MAX])
+                    } else {
+                        image::LumaA([0u16, 0])
+                    }
+                })),
+            ),
+            (
+                "Rgba16",
+                image::DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(2, 1, |x, _| {
+                    if x == 0 {
+                        image::Rgba([200u16 * 257, 200u16 * 257, 200u16 * 257, u16::MAX])
+                    } else {
+                        image::Rgba([u16::MAX, 0, 0, 0])
+                    }
+                })),
+            ),
+            (
+                "Rgba32F",
+                image::DynamicImage::ImageRgba32F(image::ImageBuffer::from_fn(2, 1, |x, _| {
+                    if x == 0 {
+                        image::Rgba([200.0 / 255.0, 200.0 / 255.0, 200.0 / 255.0, 1.0])
+                    } else {
+                        image::Rgba([1.0, 0.0, 0.0, 0.0])
+                    }
+                })),
+            ),
+        ];
+
+        for (name, img) in cases {
+            let rgb = convert_to_rgb8(img);
+            assert_eq!(
+                *rgb.get_pixel(0, 0),
+                image::Rgb([200, 200, 200]),
+                "{name} opaque"
+            );
+            assert_eq!(
+                *rgb.get_pixel(1, 0),
+                image::Rgb([128, 128, 128]),
+                "{name} transparent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_image_encoding_check_color_matches_encoders() {
+        let images = vec![
+            image::DynamicImage::ImageLuma8(image::GrayImage::new(2, 2)),
+            image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::new(2, 2)),
+            image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2)),
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2)),
+            image::DynamicImage::ImageLuma16(image::ImageBuffer::new(2, 2)),
+            image::DynamicImage::ImageLumaA16(image::ImageBuffer::new(2, 2)),
+            image::DynamicImage::ImageRgb16(image::ImageBuffer::new(2, 2)),
+            image::DynamicImage::ImageRgba16(image::ImageBuffer::new(2, 2)),
+            image::DynamicImage::ImageRgb32F(image::ImageBuffer::new(2, 2)),
+            image::DynamicImage::ImageRgba32F(image::ImageBuffer::new(2, 2)),
+        ];
+
+        for encode_format in [EncodeFormat::Png, EncodeFormat::Jpeg] {
+            for img_to_rgb8 in [false, true] {
+                let encoding = ImageEncoding {
+                    encode_images: true,
+                    img_to_rgb8,
+                    encode_format,
+                    jpeg_quality: 80,
+                };
+                for img in &images {
+                    let color = img.color();
+                    let checked = encoding.check_color(color).is_ok();
+                    let actual = image_to_payload(img.clone(), &None, &String::new(), encoding)
+                        .await
+                        .is_ok();
+                    assert_eq!(
+                        checked, actual,
+                        "mismatch for {encode_format:?} img_to_rgb8={img_to_rgb8} color={color:?}"
+                    );
+                }
+            }
+        }
     }
 }

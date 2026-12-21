@@ -12,6 +12,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path as LocalPath;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zarrs::array::{
     Array, ArrayCreateError, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit,
@@ -36,8 +37,7 @@ use zarrs_object_store::AsyncObjectStore;
 #[derive(Deserialize)]
 pub(crate) struct Config {
     store: String,
-    #[serde(default)]
-    image_layout: ImageLayout,
+    image_layout: Option<ImageLayout>,
     #[serde(default = "default_array")]
     array: String,
     #[serde(default = "default_whole_array")]
@@ -63,6 +63,44 @@ pub(crate) struct ZarrSource {
     config: Config,
     reader: Arc<StoreReader>,
     stores: Stores,
+    collection: Arc<CollectionProgress>,
+}
+
+struct CollectionProgress {
+    remaining: AtomicUsize,
+    opened: AtomicBool,
+    first_error: OnceLock<String>,
+}
+
+impl CollectionProgress {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(count),
+            opened: AtomicBool::new(false),
+            first_error: OnceLock::new(),
+        }
+    }
+
+    fn record_open(&self) {
+        self.opened.store(true, Ordering::Release);
+        self.remaining.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn record_skip(&self, reason: String, root: &str) -> LoadError {
+        self.first_error.get_or_init(|| reason);
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.opened.load(Ordering::Acquire)
+        {
+            let detail = self
+                .first_error
+                .get()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            LoadError::Fatal(format!("no readable Zarr stores found in {root}{detail}"))
+        } else {
+            LoadError::Skip
+        }
+    }
 }
 
 enum Stores {
@@ -160,9 +198,8 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
                 .is_some_and(|stores| stores.iter().any(|s| s.location.starts_with("s3://")));
         let transform = &context.settings.image_transform;
         let encoding = context.settings.encoding;
-        let wants_image = transform.is_some() || encoding.img_to_rgb8 || encoding.encode_images;
         let reader = Arc::new(StoreReader {
-            image_layout: wants_image.then_some(config.image_layout),
+            image_layout: config.image_layout,
             transform: transform.clone(),
             encoding,
             path: format!("/{}", config.array.trim_matches('/')),
@@ -180,6 +217,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
                         config,
                         reader,
                         stores: Stores::Single(array),
+                        collection: Arc::new(CollectionProgress::new(0)),
                     })
                 }
                 Err(OpenError::Missing(original)) => {
@@ -202,9 +240,11 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
         if config.random_sampling {
             stores.shuffle(&mut config.rng());
         }
+        let collection = Arc::new(CollectionProgress::new(stores.len()));
         Ok(Self {
             reader,
             stores: Stores::Many(stores),
+            collection,
             config,
         })
     }
@@ -238,7 +278,11 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
                 let mut opens = stream::iter(stores.iter().cloned())
                     .map(|store| {
                         let reader = self.reader.clone();
-                        tokio::task::spawn_blocking(move || reader.open_child(&store))
+                        let collection = self.collection.clone();
+                        let root = self.config.store.clone();
+                        tokio::task::spawn_blocking(move || {
+                            reader.open_child(&store, &collection, &root)
+                        })
                     })
                     .buffered(self.max_tasks().max(1));
                 while let Some(open) = opens.next().await {
@@ -264,8 +308,10 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
 
     async fn load(&self, item: Item) -> Result<Sample, LoadError> {
         let reader = self.reader.clone();
+        let collection = self.collection.clone();
+        let root = self.config.store.clone();
         let (id, data) = tokio::task::spawn_blocking(move || match item {
-            Item::WholeStore(store) => reader.open_child(&store)?.read(None),
+            Item::WholeStore(store) => reader.open_child(&store, &collection, &root)?.read(None),
             Item::Array(array, index) => array.read(index),
         })
         .await
@@ -340,15 +386,23 @@ enum OpenError {
 type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
 impl StoreReader {
-    fn open_child(&self, spec: &StoreSpec) -> Result<Arc<OpenArray>, LoadError> {
-        self.open(&spec.location, Some(&spec.id), 1)
-            .map_err(|error| match error {
-                OpenError::Fatal(e) => LoadError::Fatal(e),
-                OpenError::Missing(e) | OpenError::Invalid(e) => {
-                    log::warn!("skipping Zarr store {}: {e}", spec.location);
-                    LoadError::Skip
-                }
-            })
+    fn open_child(
+        &self,
+        spec: &StoreSpec,
+        collection: &CollectionProgress,
+        root: &str,
+    ) -> Result<Arc<OpenArray>, LoadError> {
+        match self.open(&spec.location, Some(&spec.id), 1) {
+            Ok(array) => {
+                collection.record_open();
+                Ok(array)
+            }
+            Err(OpenError::Fatal(e)) => Err(LoadError::Fatal(e)),
+            Err(OpenError::Missing(e) | OpenError::Invalid(e)) => {
+                log::warn!("skipping Zarr store {}: {e}", spec.location);
+                Err(collection.record_skip(e, root))
+            }
+        }
     }
 
     fn open(
@@ -415,7 +469,7 @@ impl StoreReader {
         };
         let image = self
             .image_layout
-            .map(|layout| ImageSpec::new(layout, shape, dtype.as_ref()))
+            .map(|layout| ImageSpec::new(layout, shape, dtype.as_ref(), self.encoding))
             .transpose()
             .map_err(OpenError::Invalid)?;
         let array = Arc::new(array);
