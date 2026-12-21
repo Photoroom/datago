@@ -76,15 +76,20 @@ def fixture(root, count, collection, height, width):
 
 
 def datago_pass(root, count, workers, collection, resize, size, consume):
+    source_config = {
+        "store": str(root),
+        "array": "/",
+        "whole_array": collection,
+    }
     config = {
         "source_type": "zarr",
-        "source_config": {"store": str(root), "array": "/", "whole_array": collection},
+        "source_config": source_config,
         "image_format": "numpy",
         "samples_buffer_size": workers,
         "limit": count,
     }
     if resize:
-        config["source_config"]["image_layout"] = "chw"
+        source_config["image_layout"] = "chw"
         config["image_config"] = {
             "crop_and_resize": True,
             "default_image_size": size,

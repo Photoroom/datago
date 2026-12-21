@@ -215,9 +215,9 @@ def test_image_transforms_match_file_source(tmp_path, encoding):
             }
         )
     ).get_sample(timeout=10)
-    sample = client(
-        store, "/", image_layout="chw", image_config=settings
-    ).get_sample(timeout=10)
+    sample = client(store, "/", image_layout="chw", image_config=settings).get_sample(
+        timeout=10
+    )
     assert sample.array is None
     payload = sample.image.get_payload()
     assert (payload.original_width, payload.original_height) == (10, 6)
@@ -284,7 +284,13 @@ def test_zarr_high_bit_depth_resize_and_alpha_to_rgb8(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "shape,dtype", [((4, 8, 8), "float32"), ((5, 6, 7), "uint8"), ((3, 5), "int32"), ((0, 5), "uint8")]
+    "shape,dtype",
+    [
+        ((4, 8, 8), "float32"),
+        ((5, 6, 7), "uint8"),
+        ((3, 5), "int32"),
+        ((0, 5), "uint8"),
+    ],
 )
 def test_image_mode_is_explicit_opt_in(tmp_path, shape, dtype):
     zarr.create_array(store=str(tmp_path), shape=shape, dtype=dtype)
