@@ -180,7 +180,6 @@ def test_original_image():
 
 def test_duplicate_state():
     client_config = get_json_config()
-    client_config["source_config"]["return_duplicate_state"] = True
     dataset = DatagoIterDataset(client_config, return_python_types=False)
 
     sample = next(iter(dataset))
