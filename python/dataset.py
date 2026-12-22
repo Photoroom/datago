@@ -51,7 +51,6 @@ if __name__ == "__main__":
             "page_size": 10,
             "sources": "COYO",
             "random_sampling": True,
-            "seed": 42,
             "require_images": True,
             "has_attributes": "caption_moondream",
             "rank": 0,

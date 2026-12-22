@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceFileConfig {
     pub root_path: String,
 
@@ -46,6 +47,7 @@ fn get_data_slice_multirank(quorum: usize, rank: usize, world_size: usize) -> (u
 fn enumerate_files(
     samples_metadata_tx: kanal::Sender<PathBuf>,
     source_config: SourceFileConfig,
+    pass: u64,
 ) -> Result<(), String> {
     // Get an iterator over regular files only. Besides skipping directories with
     // image-like names, this avoids opening FIFOs/devices in the blocking decoder.
@@ -106,7 +108,11 @@ fn enumerate_files(
             files = files.drain(start..end).collect();
         }
         if source_config.random_sampling {
-            files.shuffle(&mut crate::source::sampling_rng(source_config.seed));
+            files.shuffle(&mut crate::source::sampling_rng(
+                source_config.seed,
+                pass,
+                source_config.rank,
+            ));
         }
         Box::new(files.into_iter())
     } else {
@@ -131,6 +137,7 @@ pub(crate) struct FileSource {
     config: SourceFileConfig,
     image_transform: Arc<Option<ARAwareTransform>>,
     encoding: ImageEncoding,
+    pass: u64,
 }
 
 impl Source for FileSource {
@@ -145,13 +152,15 @@ impl Source for FileSource {
             config,
             image_transform: context.image_transform.clone(),
             encoding: context.encoding,
+            pass: context.pass,
         })
     }
 
     async fn enumerate(&self, items: kanal::Sender<Self::Item>) -> Result<(), String> {
         // The walk blocks; it stops on its own once `items` closes.
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || enumerate_files(items, config))
+        let pass = self.pass;
+        tokio::task::spawn_blocking(move || enumerate_files(items, config, pass))
             .await
             .map_err(|error| format!("file walk failed: {error}"))?
     }
@@ -267,6 +276,7 @@ mod tests {
             image_transform: Arc::new(None),
             encoding: ImageEncoding::default(),
             max_connections: 1,
+            pass: 0,
         };
         let config = serde_json::json!({"root_path": root});
         let engine = crate::source::launch::<FileSource>(&config, &context, 20, limit).unwrap();
@@ -353,7 +363,7 @@ mod tests {
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
         });
 
         let mut received_files = Vec::new();
@@ -401,6 +411,7 @@ mod tests {
                 rank: 0,
                 world_size: 1,
             },
+            0,
         )
         .unwrap();
         assert_eq!(receiver.recv().unwrap(), image_link);
@@ -425,7 +436,7 @@ mod tests {
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
         });
 
         let mut received_files = Vec::new();
@@ -467,11 +478,11 @@ mod tests {
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx1, config1).unwrap();
+            enumerate_files(tx1, config1, 0).unwrap();
         });
 
         std::thread::spawn(move || {
-            enumerate_files(tx2, config2).unwrap();
+            enumerate_files(tx2, config2, 0).unwrap();
         });
 
         let mut files_rank0 = Vec::new();
@@ -511,7 +522,7 @@ mod tests {
                 world_size: 2,
             };
             let (tx, rx) = kanal::unbounded();
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
             std::iter::from_fn(|| rx.recv().ok()).collect::<Vec<_>>()
         };
         let first = enumerate(Some(0));
@@ -542,7 +553,7 @@ mod tests {
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
         });
 
         let mut received_files = Vec::new();

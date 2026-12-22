@@ -75,7 +75,8 @@ def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch, see
     # One load at a time makes the observed order match the enumeration order.
     monkeypatch.setenv("DATAGO_MAX_TASKS", "1")
     zarr.create_array(store=str(tmp_path), shape=(49,), chunks=(4,), dtype="uint8")
-    for rank in range(2):
+
+    def run_two_passes(rank):
         reader = client(
             tmp_path,
             "/",
@@ -93,10 +94,13 @@ def test_random_sampling_shuffles_each_rank_each_pass(tmp_path, monkeypatch, see
                 indices.append(int(sample.id.removeprefix("/")))
             assert sorted(indices) == list(range(rank, 49, 2))
             passes.append(indices)
-        if seed is None:
-            assert passes[0] != passes[1]
-        else:
-            assert passes[0] == passes[1]
+        return passes
+
+    for rank in range(2):
+        passes = run_two_passes(rank)
+        assert passes[0] != passes[1]
+        if seed is not None:
+            assert run_two_passes(rank) == passes
 
 
 @pytest.mark.parametrize("shape", [(0, 3), (2, 0)])

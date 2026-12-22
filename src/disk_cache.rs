@@ -11,12 +11,35 @@ use std::sync::{mpsc, Arc, Mutex};
 use tempfile::tempfile_in;
 
 /// Cache settings live beside the source's existing JSON fields.
-#[derive(Deserialize)]
 pub(crate) struct CachedSourceConfig<T> {
-    #[serde(flatten)]
     pub source: T,
     cache_dir: Option<PathBuf>,
     cache_max_bytes: Option<NonZeroUsize>,
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CachedSourceConfig<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let cache_dir = map
+            .remove("cache_dir")
+            .map(serde_json::from_value::<Option<PathBuf>>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .flatten();
+        let cache_max_bytes = map
+            .remove("cache_max_bytes")
+            .map(serde_json::from_value::<Option<NonZeroUsize>>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .flatten();
+        let source =
+            T::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            source,
+            cache_dir,
+            cache_max_bytes,
+        })
+    }
 }
 
 impl<T> CachedSourceConfig<T> {

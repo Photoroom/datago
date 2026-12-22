@@ -5,7 +5,6 @@ use crate::source::{check_partition, default_world_size, LoadError, Source};
 use crate::worker_http;
 use crate::worker_utils::{max_retries_from_env, max_tasks_from_env};
 use log::{debug, warn};
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
 use reqwest::header::AUTHORIZATION;
@@ -17,6 +16,7 @@ use crate::structs::{new_shared_client, Sample, SharedClient};
 use kanal::Sender;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceDBConfig {
     pub sources: String,
     pub page_size: usize,
@@ -315,9 +315,7 @@ fn build_request(source_config: SourceDBConfig) -> DbRequest {
         max_pixel_count: maybe_add_int(source_config.max_pixel_count),
         duplicate_state: maybe_add_int(source_config.duplicate_state),
         attributes: source_config.attributes,
-        // The server randomizes independently on each request. Seeded reads
-        // use its stable cursor listing and shuffle each page locally.
-        random_sampling: source_config.random_sampling && source_config.seed.is_none(),
+        random_sampling: source_config.random_sampling,
         partition: if source_config.world_size > 1 {
             format!("{}", source_config.rank)
         } else {
@@ -365,10 +363,6 @@ async fn pull_and_dispatch_pages(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Token {api_key}")).map_err(|error| error.to_string())?,
     );
-    let mut rng = source_config
-        .seed
-        .filter(|_| source_config.random_sampling)
-        .map(StdRng::seed_from_u64);
     let mut request = build_request(source_config)
         .get_http_request(&api_url, &api_key)
         .await;
@@ -378,9 +372,6 @@ async fn pull_and_dispatch_pages(
             .get_mut("results")
             .and_then(serde_json::Value::as_array_mut)
             .ok_or("metadata page must contain a results array")?;
-        if let Some(rng) = &mut rng {
-            results.shuffle(rng);
-        }
         for sample in results.drain(..) {
             if samples_metadata_tx.as_async().send(sample).await.is_err() {
                 return Ok(());
@@ -422,6 +413,9 @@ impl Source<CachedSourceContext<'_>> for DbSource {
 
     fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         check_partition(options.source.rank, options.source.world_size)?;
+        if options.source.seed.is_some() {
+            return Err("DB source does not support seeded random_sampling yet".into());
+        }
         let cache = options.cache(context.job_cache, Some("db"))?;
         let config = options.source;
         Ok(Self {
@@ -689,6 +683,7 @@ mod tests {
                 image_transform: Arc::new(None),
                 encoding: ImageEncoding::default(),
                 max_connections: 1,
+                pass: 0,
             },
             job_cache: &Default::default(),
         };
@@ -697,5 +692,49 @@ mod tests {
             DbSource::new(config, &context).err().unwrap(),
             "rank 2 must be less than world_size 1"
         );
+    }
+
+    #[test]
+    fn test_db_rejects_seed_and_unknown_fields_but_allows_cache() {
+        let context = CachedSourceContext {
+            settings: &crate::source::SourceContext {
+                image_transform: Arc::new(None),
+                encoding: ImageEncoding::default(),
+                max_connections: 1,
+                pass: 0,
+            },
+            job_cache: &Default::default(),
+        };
+
+        let seeded: CachedSourceConfig<SourceDBConfig> =
+            serde_json::from_value(serde_json::json!({
+                "sources": "mock",
+                "page_size": 10,
+                "random_sampling": true,
+                "seed": 42,
+            }))
+            .unwrap();
+        assert!(DbSource::new(seeded, &context)
+            .err()
+            .unwrap()
+            .contains("seeded random_sampling"));
+
+        let unknown =
+            serde_json::from_value::<CachedSourceConfig<SourceDBConfig>>(serde_json::json!({
+                "sources": "mock",
+                "page_size": 10,
+                "seeds": 42,
+            }));
+        assert!(unknown.is_err());
+
+        // Flattened cache fields remain accepted alongside deny_unknown_fields.
+        let with_cache =
+            serde_json::from_value::<CachedSourceConfig<SourceDBConfig>>(serde_json::json!({
+                "sources": "mock",
+                "page_size": 10,
+                "cache_dir": "/tmp/datago-test-cache",
+                "cache_max_bytes": 1024,
+            }));
+        assert!(with_cache.is_ok());
     }
 }

@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "datago"
-version = "2026.12.2"
+version = "2026.12.3"
 dependencies = [
  "async-compression",
  "async-tar",

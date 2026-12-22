@@ -143,17 +143,19 @@ number of candidate paths and have a longer startup on large trees.
 
 Set `"random_sampling": true` and `"seed": 42` inside `source_config` to repeat
 the shuffle when the source listing and rank configuration are unchanged. The seed is an unsigned 64-bit
-integer, including zero. Omit it for a fresh shuffle, or use a different seed
-per epoch (for example, `42 + epoch`) when constructing the next client.
+integer, including zero. Omit it for a fresh unseeded shuffle. Restarting the
+same client with `start()` mixes the pass index into the seed so consecutive
+epochs get fresh, reproducible orders; constructing a new client with the same
+seed replays the sequence from pass 0. Each rank also mixes its `rank` into the
+seed so distributed WebDataset ranks do not fetch the same shards in lockstep.
+Unknown keys inside `source_config` are rejected at startup.
 
 | Source | What gets shuffled |
 | --- | --- |
 | File | The files assigned to the current rank. |
 | WebDataset | The shard launch order. Samples within each tar keep their archive order during enumeration. |
 | Zarr | The rank’s stores in a collection, or its leading-axis slices in a single array. |
-| DB | The results within each cursor page of the rank’s filtered listing. Page order is preserved. Set `page_size` above one to mix samples. Unseeded random reads use Dataroom’s random endpoint. |
-
-A DB run with a small `limit` draws from the first pages of the listing.
+| DB | Not supported yet (`seed` is rejected at startup; unseeded `random_sampling: true` uses Dataroom’s random endpoint). |
 
 Workers still deliver samples as they finish. For exact replay of the delivered
 IDs, use `DATAGO_MAX_TASKS=1` and, for WebDataset, `concurrent_downloads: 1`.
@@ -232,6 +234,18 @@ finally:
 The existing Rust `get_sample()` remains a compatibility wrapper: it logs failures
 and returns `None`. Use `try_get_sample()` when failure must be distinguished from
 normal exhaustion. Python propagates failures through its existing read methods.
+
+### Release notes: 2026.12.3
+
+- **Breaking change:** unknown keys inside `source_config` are now rejected at
+  startup across all sources (`file`, `db`, `webdataset`, `zarr`) instead of
+  being silently ignored. Remove stale or misspelled keys (such as `"shuffle"`
+  on WebDataset).
+- Support seeded shuffling (`"random_sampling": true, "seed": 42`) across
+  `file`, `webdataset`, and `zarr`. Restarting a seeded client with `start()`
+  mixes the pass index into the seed for fresh per-epoch orders, and each rank
+  mixes its `rank` into the seed. `db` currently rejects `seed` at startup.
+  See [Seeded shuffling](#seeded-shuffling).
 
 ### Release notes: 2026.12.2
 
@@ -320,7 +334,6 @@ config = {
         "sources": os.environ.get("DATAROOM_TEST_SOURCE", ""),
         "page_size": 500,
         "random_sampling": True,
-        "seed": 42,
         "rank": 0,
         "world_size": 1,
     },

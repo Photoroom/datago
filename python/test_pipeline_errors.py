@@ -444,49 +444,23 @@ def test_shard_listing_distinguishes_empty_from_invalid(body, failed):
             client.stop()
 
 
-def test_db_seed_replays_shuffle_across_pages(monkeypatch):
-    monkeypatch.setenv("DATAGO_MAX_TASKS", "1")
-    pages = [[str(i) for i in range(start, start + 12)] for start in (0, 12)]
-
-    def respond(path):
-        if path.startswith("/images/?"):
-            ids, following = pages[0], url + "/second"
-        elif path == "/second":
-            ids, following = pages[1], None
-        else:
-            return 404, b"unexpected endpoint"
-        rows = [{"id": i, "source": "mock", "attributes": {}} for i in ids]
-        return 200, json.dumps({"results": rows, "next": following}).encode()
-
-    def read(seed, random_sampling=True):
-        client = db_client(
-            monkeypatch,
-            url,
-            limit=24,
-            source_config={
-                "sources": "mock",
-                "page_size": 12,
-                "random_sampling": random_sampling,
-                "seed": seed,
-            },
-        )
-        try:
-            return [
-                sample.id for sample in iter(lambda: client.get_sample(timeout=5), None)
-            ]
-        finally:
-            client.stop()
-
-    with serve(respond) as url:
-        first = read(0)
-        assert first == read(0)
-        assert first != read(42)
-        assert read(42, random_sampling=False) == pages[0] + pages[1]
-        assert set(first[:12]) == set(pages[0])
-        assert set(first[12:]) == set(pages[1])
+def test_db_rejects_seed(monkeypatch):
+    client = db_client(
+        monkeypatch,
+        "http://127.0.0.1:9",
+        limit=1,
+        source_config={
+            "sources": "mock",
+            "page_size": 12,
+            "random_sampling": True,
+            "seed": 42,
+        },
+    )
+    with pytest.raises(ValueError, match="seeded random_sampling"):
+        client.start()
 
 
-def test_webdataset_seed_replays_shard_launch_order(monkeypatch):
+def test_webdataset_seed_replays_advances_on_restart_and_spreads_ranks(monkeypatch):
     monkeypatch.setenv("DATAGO_MAX_RETRIES", "1")
     requested = []
     archive = io.BytesIO()
@@ -497,9 +471,8 @@ def test_webdataset_seed_replays_shard_launch_order(monkeypatch):
         requested.append(path)
         return 200, archive.getvalue()
 
-    def read(seed):
-        requested.clear()
-        client = DatagoClient(
+    def make_client(url, seed, rank=0, world_size=1):
+        return DatagoClient(
             json.dumps(
                 {
                     "source_type": "webdataset",
@@ -508,20 +481,78 @@ def test_webdataset_seed_replays_shard_launch_order(monkeypatch):
                         "random_sampling": True,
                         "seed": seed,
                         "concurrent_downloads": 1,
+                        "rank": rank,
+                        "world_size": world_size,
                     },
                     "samples_buffer_size": 2,
                     "limit": 1,
                 }
             )
         )
-        try:
-            assert client.get_sample(timeout=10) is None
-            return list(requested)
-        finally:
-            client.stop()
+
+    def drain(client):
+        requested.clear()
+        assert client.get_sample(timeout=10) is None
+        return list(requested)
 
     with serve(respond) as url:
-        first = read(0)
-        assert first == read(0)
-        assert first != read(42)
-        assert sorted(first) == [f"/{i:02}.tar" for i in range(12)]
+        # Same seed replays pass 0 and pass 1 across independent clients,
+        # while restarting one client advances to a fresh order on pass 1.
+        c1 = make_client(url, seed=0)
+        try:
+            pass0 = drain(c1)
+            c1.start()
+            pass1 = drain(c1)
+        finally:
+            c1.stop()
+
+        c2 = make_client(url, seed=0)
+        try:
+            assert drain(c2) == pass0
+            c2.start()
+            assert drain(c2) == pass1
+        finally:
+            c2.stop()
+
+        assert pass0 != pass1
+        assert sorted(pass0) == [f"/{i:02}.tar" for i in range(12)]
+
+        # Different seed produces a different order.
+        c3 = make_client(url, seed=42)
+        try:
+            assert drain(c3) != pass0
+        finally:
+            c3.stop()
+
+        # Different ranks with the same seed do not fetch shards in lockstep.
+        r0 = make_client(url, seed=42, rank=0, world_size=2)
+        r1 = make_client(url, seed=42, rank=1, world_size=2)
+        try:
+            assert drain(r0) != drain(r1)
+        finally:
+            r0.stop()
+            r1.stop()
+
+
+@pytest.mark.parametrize(
+    "source_type,source_config",
+    [
+        ("file", {"root_path": "/tmp", "seeds": 42}),
+        ("db", {"sources": "mock", "page_size": 10, "seeds": 42}),
+        ("webdataset", {"url": "http://127.0.0.1:9/{00..01}.tar", "shuffle": True}),
+        ("zarr", {"store": "/tmp", "seeds": 42}),
+    ],
+)
+def test_unknown_source_config_keys_rejected(source_type, source_config):
+    client = DatagoClient(
+        json.dumps(
+            {
+                "source_type": source_type,
+                "source_config": source_config,
+                "samples_buffer_size": 2,
+                "limit": 1,
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="unknown field"):
+        client.start()
