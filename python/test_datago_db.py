@@ -22,7 +22,6 @@ def get_json_config():
             "has_masks": "segmentation_mask",
             "has_latents": "masked_image",
             "has_attributes": "caption_coca,caption_cogvlm,caption_moondream",
-            "return_latents": "masked_image",
             "rank": 0,
             "world_size": 1,
         },
