@@ -39,6 +39,11 @@ pub(crate) struct SourceContext {
     pub max_connections: usize,
 }
 
+pub(crate) struct CachedSourceContext<'a> {
+    pub settings: &'a SourceContext,
+    pub job_cache: &'a crate::disk_cache::JobCache,
+}
+
 /// Where samples come from. One value is shared by the feeder thread and all
 /// the loading tasks, so it is the natural home for state they have in common
 /// (a connection pool, the parsed configuration).

@@ -248,20 +248,20 @@ impl DatagoClient {
             max_connections: self.max_connections,
         };
         let job_cache = &self.runtime.as_ref().unwrap().job_cache;
-        let http = crate::http_client::HttpSourceContext {
+        let cached = crate::source::CachedSourceContext {
             settings: &context,
             job_cache,
         };
         let engine = match self.source_type {
-            SourceType::Zarr => self.launch::<crate::generator_zarr::ZarrSource, _>(job_cache),
+            SourceType::Zarr => self.launch::<crate::generator_zarr::ZarrSource, _>(&cached),
             SourceType::File => source::launch::<FileSource>(
                 &self.source_config,
                 &context,
                 self.samples_buffer,
                 self.limit,
             ),
-            SourceType::Db => self.launch::<DbSource, _>(&http),
-            SourceType::WebDataset => self.launch::<WebDatasetSource, _>(&http),
+            SourceType::Db => self.launch::<DbSource, _>(&cached),
+            SourceType::WebDataset => self.launch::<WebDatasetSource, _>(&cached),
             SourceType::Invalid => Err(DatagoError::Configuration("invalid source type".into())),
         }?;
         state.generation = state.generation.wrapping_add(1);

@@ -1,6 +1,10 @@
 //! Stream whole Zarr arrays or leading-axis slices from one or more stores.
-use crate::disk_cache::{CachedSourceConfig, DiskCache, JobCache};
-use crate::source::{check_partition, default_world_size, LoadError, Source};
+mod pixels;
+
+use self::pixels::{ImageLayout, ImageSpec};
+use crate::disk_cache::{CachedSourceConfig, DiskCache};
+use crate::image_processing::{image_to_payload, ARAwareTransform, ImageEncoding};
+use crate::source::{check_partition, default_world_size, CachedSourceContext, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use futures::{stream, StreamExt};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -8,6 +12,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path as LocalPath;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zarrs::array::{
     Array, ArrayCreateError, ArrayShardedExt, ChunkCache, ChunkCacheDecodedLruSizeLimit,
@@ -32,6 +37,7 @@ use zarrs_object_store::AsyncObjectStore;
 #[derive(Deserialize)]
 pub(crate) struct Config {
     store: String,
+    image_layout: Option<ImageLayout>,
     #[serde(default = "default_array")]
     array: String,
     #[serde(default = "default_whole_array")]
@@ -57,6 +63,44 @@ pub(crate) struct ZarrSource {
     config: Config,
     reader: Arc<StoreReader>,
     stores: Stores,
+    collection: Arc<CollectionProgress>,
+}
+
+struct CollectionProgress {
+    remaining: AtomicUsize,
+    opened: AtomicBool,
+    first_error: OnceLock<String>,
+}
+
+impl CollectionProgress {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(count),
+            opened: AtomicBool::new(false),
+            first_error: OnceLock::new(),
+        }
+    }
+
+    fn record_open(&self) {
+        self.opened.store(true, Ordering::Release);
+        self.remaining.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn record_skip(&self, reason: String, root: &str) -> LoadError {
+        self.first_error.get_or_init(|| reason);
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.opened.load(Ordering::Acquire)
+        {
+            let detail = self
+                .first_error
+                .get()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            LoadError::Fatal(format!("no readable Zarr stores found in {root}{detail}"))
+        } else {
+            LoadError::Skip
+        }
+    }
 }
 
 enum Stores {
@@ -76,6 +120,9 @@ pub(crate) enum Item {
 }
 
 struct StoreReader {
+    image_layout: Option<ImageLayout>,
+    transform: Arc<Option<ARAwareTransform>>,
+    encoding: ImageEncoding,
     path: String,
     whole_array: bool,
     s3: Mutex<S3Pool>,
@@ -83,6 +130,7 @@ struct StoreReader {
 }
 
 pub(crate) struct OpenArray {
+    image: Option<ImageSpec>,
     id: String,
     array: Arc<Array<dyn ReadableStorageTraits>>,
     cache: Option<Arc<ChunkCacheDecodedLruSizeLimit>>,
@@ -128,12 +176,12 @@ fn shared_chunk_cache(
     })
 }
 
-impl Source<JobCache> for ZarrSource {
+impl Source<CachedSourceContext<'_>> for ZarrSource {
     const NAME: &'static str = "zarr";
     type Config = CachedSourceConfig<Config>;
     type Item = Item;
 
-    fn new(options: Self::Config, cache: &JobCache) -> Result<Self, String> {
+    fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         let config = &options.source;
         check_partition(config.rank, config.world_size)?;
         let mut s3 = S3Pool::default();
@@ -148,11 +196,16 @@ impl Source<JobCache> for ZarrSource {
             || manifest
                 .as_ref()
                 .is_some_and(|stores| stores.iter().any(|s| s.location.starts_with("s3://")));
+        let transform = &context.settings.image_transform;
+        let encoding = context.settings.encoding;
         let reader = Arc::new(StoreReader {
+            image_layout: config.image_layout,
+            transform: transform.clone(),
+            encoding,
             path: format!("/{}", config.array.trim_matches('/')),
             whole_array: config.whole_array,
             s3: Mutex::new(s3),
-            cache: options.cache(cache, remote.then_some(&config.store))?,
+            cache: options.cache(context.job_cache, remote.then_some(&config.store))?,
         });
         let config = options.source;
         let stores = if let Some(stores) = manifest {
@@ -164,6 +217,7 @@ impl Source<JobCache> for ZarrSource {
                         config,
                         reader,
                         stores: Stores::Single(array),
+                        collection: Arc::new(CollectionProgress::new(0)),
                     })
                 }
                 Err(OpenError::Missing(original)) => {
@@ -186,9 +240,11 @@ impl Source<JobCache> for ZarrSource {
         if config.random_sampling {
             stores.shuffle(&mut config.rng());
         }
+        let collection = Arc::new(CollectionProgress::new(stores.len()));
         Ok(Self {
             reader,
             stores: Stores::Many(stores),
+            collection,
             config,
         })
     }
@@ -222,7 +278,11 @@ impl Source<JobCache> for ZarrSource {
                 let mut opens = stream::iter(stores.iter().cloned())
                     .map(|store| {
                         let reader = self.reader.clone();
-                        tokio::task::spawn_blocking(move || reader.open_child(&store))
+                        let collection = self.collection.clone();
+                        let root = self.config.store.clone();
+                        tokio::task::spawn_blocking(move || {
+                            reader.open_child(&store, &collection, &root)
+                        })
                     })
                     .buffered(self.max_tasks().max(1));
                 while let Some(open) = opens.next().await {
@@ -248,12 +308,44 @@ impl Source<JobCache> for ZarrSource {
 
     async fn load(&self, item: Item) -> Result<Sample, LoadError> {
         let reader = self.reader.clone();
-        tokio::task::spawn_blocking(move || match item {
-            Item::WholeStore(store) => reader.open_child(&store)?.read(None),
+        let collection = self.collection.clone();
+        let root = self.config.store.clone();
+        let (id, data) = tokio::task::spawn_blocking(move || match item {
+            Item::WholeStore(store) => reader.open_child(&store, &collection, &root)?.read(None),
             Item::Array(array, index) => array.read(index),
         })
         .await
-        .map_err(|e| LoadError::Fatal(format!("Zarr load failed: {e}")))?
+        .map_err(|e| LoadError::Fatal(format!("Zarr load failed: {e}")))??;
+        let (array, image) = match data {
+            SampleData::Array(array) => (Some(array), ImagePayload::default()),
+            SampleData::Image(image) => {
+                let payload = image_to_payload(
+                    image,
+                    &self.reader.transform,
+                    &String::new(),
+                    self.reader.encoding,
+                )
+                .await
+                .map_err(|e| {
+                    log::warn!("skipping Zarr image {id}: {e}");
+                    LoadError::Skip
+                })?;
+                (None, payload)
+            }
+        };
+        Ok(Sample {
+            id,
+            source: Self::NAME.into(),
+            array,
+            image: PythonImagePayload::new(image),
+            additional_images: Default::default(),
+            masks: Default::default(),
+            attributes: Default::default(),
+            tags: vec![],
+            coca_embedding: vec![],
+            duplicate_state: 0,
+            latents: Default::default(),
+        })
     }
 }
 
@@ -294,15 +386,23 @@ enum OpenError {
 type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
 impl StoreReader {
-    fn open_child(&self, spec: &StoreSpec) -> Result<Arc<OpenArray>, LoadError> {
-        self.open(&spec.location, Some(&spec.id), 1)
-            .map_err(|error| match error {
-                OpenError::Fatal(e) => LoadError::Fatal(e),
-                OpenError::Missing(e) | OpenError::Invalid(e) => {
-                    log::warn!("skipping Zarr store {}: {e}", spec.location);
-                    LoadError::Skip
-                }
-            })
+    fn open_child(
+        &self,
+        spec: &StoreSpec,
+        collection: &CollectionProgress,
+        root: &str,
+    ) -> Result<Arc<OpenArray>, LoadError> {
+        match self.open(&spec.location, Some(&spec.id), 1) {
+            Ok(array) => {
+                collection.record_open();
+                Ok(array)
+            }
+            Err(OpenError::Fatal(e)) => Err(LoadError::Fatal(e)),
+            Err(OpenError::Missing(e) | OpenError::Invalid(e)) => {
+                log::warn!("skipping Zarr store {}: {e}", spec.location);
+                Err(collection.record_skip(e, root))
+            }
+        }
     }
 
     fn open(
@@ -362,6 +462,16 @@ impl StoreReader {
                 "unsupported array dtype {dtype}"
             )));
         }
+        let shape = if self.whole_array {
+            array.shape()
+        } else {
+            &array.shape()[1..]
+        };
+        let image = self
+            .image_layout
+            .map(|layout| ImageSpec::new(layout, shape, dtype.as_ref(), self.encoding))
+            .transpose()
+            .map_err(OpenError::Invalid)?;
         let array = Arc::new(array);
         let id = match store_id {
             Some(store) if self.path == "/" => store.into(),
@@ -370,6 +480,7 @@ impl StoreReader {
             None => self.path.trim_start_matches('/').into(),
         };
         Ok(Arc::new(OpenArray {
+            image,
             id,
             cache: if self.whole_array {
                 None
@@ -471,8 +582,13 @@ impl StoreReader {
     }
 }
 
+enum SampleData {
+    Array(ArrayPayload),
+    Image(image::DynamicImage),
+}
+
 impl OpenArray {
-    fn read(&self, index: Option<u64>) -> Result<Sample, LoadError> {
+    fn read(&self, index: Option<u64>) -> Result<(String, SampleData), LoadError> {
         let array = &self.array;
         let (id, shape, subset) = if let Some(index) = index {
             let mut ranges: Vec<_> = array.shape().iter().map(|&len| 0..len).collect();
@@ -504,23 +620,18 @@ impl OpenArray {
             log::warn!("skipping Zarr sample {id}: {error}");
             LoadError::Skip
         })?;
-        Ok(Sample {
-            id,
-            source: ZarrSource::NAME.into(),
-            array: Some(ArrayPayload {
+        let data = match self.image {
+            Some(spec) => SampleData::Image(spec.decode(&bytes).map_err(|e| {
+                log::warn!("skipping Zarr image {id}: {e}");
+                LoadError::Skip
+            })?),
+            None => SampleData::Array(ArrayPayload {
                 data: Arc::new(bytes),
                 shape: shape.to_vec(),
                 dtype: self.dtype.clone(),
             }),
-            image: PythonImagePayload::new(ImagePayload::default()),
-            additional_images: Default::default(),
-            masks: Default::default(),
-            attributes: Default::default(),
-            tags: vec![],
-            coca_embedding: vec![],
-            duplicate_state: 0,
-            latents: Default::default(),
-        })
+        };
+        Ok((id, data))
     }
 }
 
@@ -710,14 +821,24 @@ mod tests {
         array.store_chunk_elements(&[0, 0, 0], &values).unwrap();
     }
 
+    fn source(config: serde_json::Value) -> Result<ZarrSource, String> {
+        ZarrSource::new(
+            serde_json::from_value(config).unwrap(),
+            &CachedSourceContext {
+                settings: &crate::source::SourceContext {
+                    image_transform: Arc::new(None),
+                    encoding: Default::default(),
+                    max_connections: 1,
+                },
+                job_cache: &Default::default(),
+            },
+        )
+    }
+
     // Load in enumeration order so assertions on partitioning and shuffling
     // are independent of worker completion order.
     async fn samples(config: serde_json::Value) -> Vec<Sample> {
-        let source = ZarrSource::new(
-            serde_json::from_value(config).unwrap(),
-            &JobCache::default(),
-        )
-        .unwrap();
+        let source = source(config).unwrap();
         let (tx, rx) = kanal::unbounded();
         source.enumerate(tx).await.unwrap();
         let mut samples = Vec::new();
@@ -831,12 +952,7 @@ mod tests {
     async fn direct_array_takes_precedence_and_missing_array_preserves_error() {
         let dir = tempfile::tempdir().unwrap();
         let config = serde_json::json!({"store": dir.path()});
-        let err = ZarrSource::new(
-            serde_json::from_value(config.clone()).unwrap(),
-            &JobCache::default(),
-        )
-        .err()
-        .unwrap();
+        let err = source(config.clone()).err().unwrap();
         assert_eq!(
             err,
             format!(
@@ -944,6 +1060,7 @@ mod tests {
         let backend: Arc<dyn ReadableStorageTraits> = store.clone();
         let array = Arc::new(Array::open(backend, "/").unwrap());
         let open = Arc::new(OpenArray {
+            image: None,
             id: String::new(),
             cache: shared_chunk_cache(&array, 1),
             array,
@@ -957,10 +1074,10 @@ mod tests {
         }))
         .await;
         for (i, sample) in samples.into_iter().enumerate() {
-            assert_eq!(
-                sample.unwrap().array.unwrap().data.as_slice(),
-                &[i as u8 + 1]
-            );
+            let (_, SampleData::Array(array)) = sample.unwrap() else {
+                panic!("expected an array sample");
+            };
+            assert_eq!(array.data.as_slice(), &[i as u8 + 1]);
         }
         assert_eq!(store.reads(), 2);
     }

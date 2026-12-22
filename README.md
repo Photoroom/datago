@@ -13,8 +13,9 @@ Datago handles, outside of the Python GIL
 - optional serialization
 
 Images can be returned as PIL objects or read-only NumPy views over shared Rust
-storage. The Zarr source **(alpha)** returns a whole local or S3-backed array or each leading-axis slice as a
-read-only NumPy ndarray. All four sources support bounded buffering, cancellation,
+storage. The Zarr source **(alpha)** returns a whole local or S3-backed array or
+each leading-axis slice as a read-only NumPy ndarray by default. It also supports
+[image transforms](#read-zarr-samples-as-images). All four sources support bounded buffering, cancellation,
 and distributed loading through source-specific rank/world-size settings.
 
 ![The selected source feeds a bounded queue. Multiple Rust workers load samples concurrently into a shared buffer. Python releases the GIL while waiting for the next sample.](assets/datago-pipeline.png)
@@ -446,14 +447,51 @@ Set `random_sampling: true` to shuffle each rank's stores (or slices for a singl
 array). An optional integer `seed` repeats the enumeration order across passes.
 Concurrent loads can finish in a different order.
 
-The converted dictionary API
-exposes the same ndarray under `"array"`, independent of `image_format`.
+By default, the converted dictionary exposes the ndarray under `"array"`,
+independent of `image_format`.
+
+#### Read Zarr samples as images
+
+Set `image_layout` (`"chw"` or `"hwc"`) in `source_config` to opt into the
+shared `image_config` pipeline for crop/resize, RGB8 conversion, and PNG/JPEG
+encoding in the workers. Leaving `image_layout` unset keeps ndarray mode
+(`sample.array`), even when `image_config` is configured. For example, to read
+each channel-first image as a 224 × 224 RGB NumPy array:
+
+```python
+client = DatagoClient(json.dumps({
+    "source_type": "zarr",
+    "source_config": {"store": "/data/images", "image_layout": "chw"},
+    "image_config": {
+        "crop_and_resize": True, "default_image_size": 224, "downsampling_ratio": 16,
+        "min_aspect_ratio": 1.0, "max_aspect_ratio": 1.0, "image_to_rgb8": True,
+    },
+    "image_format": "numpy", "samples_buffer_size": 2, "limit": 100,
+}))
+image = client.get_sample_auto_convert()["image"]  # (224, 224, 3)
+```
+
+Workers apply transforms after reading the Zarr chunks. Only the transformed
+image enters the sample queue.
+Access it through `sample.image` or the converted dictionary's `"image"` field.
+Single stores, collections and leading-axis slices use the same rules.
+
+The selected sample can be `(H, W)`, `(C, H, W)` (`image_layout: "chw"`), or
+`(H, W, C)` (`image_layout: "hwc"`). With `whole_array: true` (the default), a
+3D array is interpreted as a single image; set `whole_array: false` for a stack
+of `(N, H, W)` grayscale images (especially when `N <= 4`). In slice mode these
+shapes apply **after** removing the leading sample axis. For `uint8` and
+`uint16`, 1–4 channels map to grayscale, grayscale with alpha, RGB, and RGBA
+respectively. `float32` supports RGB and RGBA and expects pixel values in
+`[0.0, 1.0]` (out-of-range values clamp when converting to RGB8). Other dtypes
+and shapes can be read in the default ndarray mode.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
 metadata fails at startup for a single store. In a collection, unreadable arrays
-and samples that fail to decode are logged and skipped.
+and samples that fail to decode are logged and skipped, and the pass fails if
+zero stores in a non-empty collection can be opened.
 
 In slice mode, when concurrent tasks need the same eligible
 compressed chunk, one task decodes it and the others reuse the decoded bytes.
