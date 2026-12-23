@@ -360,6 +360,16 @@ impl ARAwareTransform {
         image: &image::DynamicImage,
         aspect_ratio_input: Option<&String>,
     ) -> image::DynamicImage {
+        self.crop_and_resize_with_alpha(image, aspect_ratio_input, true)
+            .await
+    }
+
+    pub(crate) async fn crop_and_resize_with_alpha(
+        &self,
+        image: &image::DynamicImage,
+        aspect_ratio_input: Option<&String>,
+        use_alpha: bool,
+    ) -> image::DynamicImage {
         let target_size = self.target_size(
             image.width(),
             image.height(),
@@ -383,7 +393,11 @@ impl ARAwareTransform {
             let mut dst_image = Image::new(target_size.0, target_size.1, image_pixel_type);
             let mut resizer = Resizer::new();
             resizer
-                .resize(image, &mut dst_image, &center_crop_resize_options())
+                .resize(
+                    image,
+                    &mut dst_image,
+                    &center_crop_resize_options().use_alpha(use_alpha),
+                )
                 .unwrap();
             image_to_dyn_image(dst_image)
         } else {
@@ -404,10 +418,20 @@ pub(crate) fn center_crop_resize_options() -> ResizeOptions {
 
 // ------------------------------------------------------------------------
 pub async fn image_to_payload(
+    image: image::DynamicImage,
+    img_tfm: &Option<ARAwareTransform>,
+    aspect_ratio: &String,
+    encoding: ImageEncoding,
+) -> Result<ImagePayload, image::ImageError> {
+    image_to_payload_with_alpha(image, img_tfm, aspect_ratio, encoding, true).await
+}
+
+pub(crate) async fn image_to_payload_with_alpha(
     mut image: image::DynamicImage,
     img_tfm: &Option<ARAwareTransform>,
     aspect_ratio: &String,
     encoding: ImageEncoding,
+    use_alpha: bool,
 ) -> Result<ImagePayload, image::ImageError> {
     let original_height = image.height() as usize;
     let original_width = image.width() as usize;
@@ -422,7 +446,9 @@ pub async fn image_to_payload(
         } else {
             Some(aspect_ratio)
         };
-        image = img_tfm.crop_and_resize(&image, aspect_ratio_input).await;
+        image = img_tfm
+            .crop_and_resize_with_alpha(&image, aspect_ratio_input, use_alpha)
+            .await;
     }
 
     let height = image.height() as usize;

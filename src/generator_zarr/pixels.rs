@@ -1,6 +1,6 @@
 //! Interpret a selected Zarr sample as pixels for the shared image pipeline.
 use crate::image_processing::{
-    center_crop_resize_options, image_to_payload, ARAwareTransform, ImageEncoding,
+    center_crop_resize_options, image_to_payload_with_alpha, ARAwareTransform, ImageEncoding,
 };
 use crate::structs::ImagePayload;
 use fast_image_resize as fr;
@@ -78,7 +78,8 @@ impl ImageSpec {
             return result;
         }
         let image = self.decode(&bytes)?;
-        image_to_payload(image, transform, &String::new(), encoding).await
+        // Zarr channels are independent planes, not alpha-premultiplied RGBA.
+        image_to_payload_with_alpha(image, transform, &String::new(), encoding, false).await
     }
 
     // Resize raw U8/U16 buffers directly into ImagePayload without an intermediate
@@ -278,9 +279,15 @@ mod tests {
         let tfm = square_transform(24);
 
         let fast = spec.to_payload(bytes.clone(), &tfm, enc).await.unwrap();
-        let reference = image_to_payload(spec.decode(&bytes).unwrap(), &tfm, &String::new(), enc)
-            .await
-            .unwrap();
+        let reference = image_to_payload_with_alpha(
+            spec.decode(&bytes).unwrap(),
+            &tfm,
+            &String::new(),
+            enc,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(fast.width, reference.width);
         assert_eq!(fast.height, reference.height);
@@ -329,7 +336,7 @@ mod tests {
         )
         .unwrap();
 
-        let from_chw = chw_spec.to_payload(chw, &tfm, enc).await.unwrap();
+        let from_chw = chw_spec.to_payload(chw.clone(), &tfm, enc).await.unwrap();
         let from_hwc = hwc_spec.to_payload(hwc, &tfm, enc).await.unwrap();
 
         assert_eq!(from_chw.data.as_slice(), from_hwc.data.as_slice());
@@ -342,6 +349,18 @@ mod tests {
             .max()
             .unwrap();
         assert!(ch0_max > 0);
+
+        // Encoding (PNG) must match the unencoded path and not premultiply channels 0..3 by channel 3.
+        let png_enc = ImageEncoding {
+            encode_images: true,
+            img_to_rgb8: false,
+            encode_format: EncodeFormat::Png,
+            jpeg_quality: 92,
+        };
+        let encoded = chw_spec.to_payload(chw, &tfm, png_enc).await.unwrap();
+        assert!(encoded.is_encoded);
+        let decoded_png = image::load_from_memory(&encoded.data).unwrap();
+        assert_eq!(decoded_png.as_bytes(), from_chw.data.as_slice());
     }
 
     #[test]
