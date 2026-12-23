@@ -9,11 +9,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceFileConfig {
     pub root_path: String,
 
     #[serde(default)]
     pub random_sampling: bool,
+    pub seed: Option<u64>,
 
     #[serde(default)]
     pub rank: usize,
@@ -45,6 +47,7 @@ fn get_data_slice_multirank(quorum: usize, rank: usize, world_size: usize) -> (u
 fn enumerate_files(
     samples_metadata_tx: kanal::Sender<PathBuf>,
     source_config: SourceFileConfig,
+    pass: u64,
 ) -> Result<(), String> {
     // Get an iterator over regular files only. Besides skipping directories with
     // image-like names, this avoids opening FIFOs/devices in the blocking decoder.
@@ -105,7 +108,11 @@ fn enumerate_files(
             files = files.drain(start..end).collect();
         }
         if source_config.random_sampling {
-            files.shuffle(&mut rand::rng());
+            files.shuffle(&mut crate::source::sampling_rng(
+                source_config.seed,
+                pass,
+                source_config.rank,
+            ));
         }
         Box::new(files.into_iter())
     } else {
@@ -130,6 +137,7 @@ pub(crate) struct FileSource {
     config: SourceFileConfig,
     image_transform: Arc<Option<ARAwareTransform>>,
     encoding: ImageEncoding,
+    pass: u64,
 }
 
 impl Source for FileSource {
@@ -144,13 +152,15 @@ impl Source for FileSource {
             config,
             image_transform: context.image_transform.clone(),
             encoding: context.encoding,
+            pass: context.pass,
         })
     }
 
     async fn enumerate(&self, items: kanal::Sender<Self::Item>) -> Result<(), String> {
         // The walk blocks; it stops on its own once `items` closes.
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || enumerate_files(items, config))
+        let pass = self.pass;
+        tokio::task::spawn_blocking(move || enumerate_files(items, config, pass))
             .await
             .map_err(|error| format!("file walk failed: {error}"))?
     }
@@ -266,6 +276,7 @@ mod tests {
             image_transform: Arc::new(None),
             encoding: ImageEncoding::default(),
             max_connections: 1,
+            pass: 0,
         };
         let config = serde_json::json!({"root_path": root});
         let engine = crate::source::launch::<FileSource>(&config, &context, 20, limit).unwrap();
@@ -345,13 +356,14 @@ mod tests {
         let (tx, rx) = kanal::bounded(100);
         let config = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 1,
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
         });
 
         let mut received_files = Vec::new();
@@ -394,10 +406,12 @@ mod tests {
             sender,
             SourceFileConfig {
                 root_path: dataset.path().to_string_lossy().into_owned(),
+                seed: None,
                 random_sampling: false,
                 rank: 0,
                 world_size: 1,
             },
+            0,
         )
         .unwrap();
         assert_eq!(receiver.recv().unwrap(), image_link);
@@ -415,13 +429,14 @@ mod tests {
         let (tx, rx) = kanal::bounded(100);
         let config = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 1,
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
         });
 
         let mut received_files = Vec::new();
@@ -446,6 +461,7 @@ mod tests {
         let (tx1, rx1) = kanal::bounded(100);
         let config1 = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 2,
@@ -455,17 +471,18 @@ mod tests {
         let (tx2, rx2) = kanal::bounded(100);
         let config2 = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 1,
             world_size: 2,
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx1, config1).unwrap();
+            enumerate_files(tx1, config1, 0).unwrap();
         });
 
         std::thread::spawn(move || {
-            enumerate_files(tx2, config2).unwrap();
+            enumerate_files(tx2, config2, 0).unwrap();
         });
 
         let mut files_rank0 = Vec::new();
@@ -495,56 +512,29 @@ mod tests {
     #[test]
     fn test_enumerate_files_random_sampling() {
         let temp_dir = TempDir::new().unwrap();
-        let temp_path = temp_dir.path();
-        let limit = 10;
-
-        create_test_images(temp_path, limit);
-
-        // Run twice with random sampling to see if order changes
-        let (tx1, rx1) = kanal::bounded(100);
-        let config1 = SourceFileConfig {
-            root_path: temp_path.to_string_lossy().to_string(),
-            random_sampling: true,
-            rank: 0,
-            world_size: 1,
+        create_test_images(temp_dir.path(), 24);
+        let enumerate = |seed| {
+            let config = SourceFileConfig {
+                root_path: temp_dir.path().to_string_lossy().to_string(),
+                random_sampling: true,
+                seed,
+                rank: 1,
+                world_size: 2,
+            };
+            let (tx, rx) = kanal::unbounded();
+            enumerate_files(tx, config, 0).unwrap();
+            std::iter::from_fn(|| rx.recv().ok()).collect::<Vec<_>>()
         };
-
-        let (tx2, rx2) = kanal::bounded(100);
-        let config2 = SourceFileConfig {
-            root_path: temp_path.to_string_lossy().to_string(),
-            random_sampling: true,
-            rank: 0,
-            world_size: 1,
-        };
-
-        std::thread::spawn(move || {
-            enumerate_files(tx1, config1).unwrap();
-        });
-
-        std::thread::spawn(move || {
-            enumerate_files(tx2, config2).unwrap();
-        });
-
-        let mut files1 = Vec::new();
-        while let Ok(value) = rx1.recv() {
-            if let Some(path) = value.to_str() {
-                files1.push(path.to_string());
-            }
-        }
-
-        let mut files2 = Vec::new();
-        while let Ok(value) = rx2.recv() {
-            if let Some(path) = value.to_str() {
-                files2.push(path.to_string());
-            }
-        }
-
-        // Should find the same files but potentially in different order
-        assert_eq!(files1.len(), files2.len());
-
-        // Check that all files from first run are in second run
-        for file in &files1 {
-            assert!(files2.contains(file));
+        let first = enumerate(Some(0));
+        assert_eq!(first, enumerate(Some(0)));
+        assert_ne!(first, enumerate(Some(42)));
+        for seed in [Some(42), None] {
+            let mut other = enumerate(seed);
+            other.sort();
+            let mut expected = first.clone();
+            expected.sort();
+            assert_eq!(other, expected);
+            assert_eq!(other.len(), 12);
         }
     }
 
@@ -556,13 +546,14 @@ mod tests {
         let (tx, rx) = kanal::bounded(100);
         let config = SourceFileConfig {
             root_path: temp_path.to_string_lossy().to_string(),
+            seed: None,
             random_sampling: false,
             rank: 0,
             world_size: 1,
         };
 
         std::thread::spawn(move || {
-            enumerate_files(tx, config).unwrap();
+            enumerate_files(tx, config, 0).unwrap();
         });
 
         let mut received_files = Vec::new();

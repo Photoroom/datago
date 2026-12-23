@@ -7,7 +7,7 @@ use crate::image_processing::{image_to_payload, ARAwareTransform, ImageEncoding}
 use crate::source::{check_partition, default_world_size, CachedSourceContext, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use futures::{stream, StreamExt};
-use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use rand::{seq::SliceRandom, Rng};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,6 +35,7 @@ use zarrs_object_store::object_store::{
 use zarrs_object_store::AsyncObjectStore;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     store: String,
     image_layout: Option<ImageLayout>,
@@ -64,6 +65,7 @@ pub(crate) struct ZarrSource {
     reader: Arc<StoreReader>,
     stores: Stores,
     collection: Arc<CollectionProgress>,
+    pass: u64,
 }
 
 struct CollectionProgress {
@@ -208,6 +210,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             cache: options.cache(context.job_cache, remote.then_some(&config.store))?,
         });
         let config = options.source;
+        let pass = context.settings.pass;
         let stores = if let Some(stores) = manifest {
             stores
         } else {
@@ -218,6 +221,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
                         reader,
                         stores: Stores::Single(array),
                         collection: Arc::new(CollectionProgress::new(0)),
+                        pass,
                     })
                 }
                 Err(OpenError::Missing(original)) => {
@@ -238,7 +242,11 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             .step_by(config.world_size)
             .collect();
         if config.random_sampling {
-            stores.shuffle(&mut config.rng());
+            stores.shuffle(&mut crate::source::sampling_rng(
+                config.seed,
+                pass,
+                config.rank,
+            ));
         }
         let collection = Arc::new(CollectionProgress::new(stores.len()));
         Ok(Self {
@@ -246,6 +254,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             stores: Stores::Many(stores),
             collection,
             config,
+            pass,
         })
     }
 
@@ -258,7 +267,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
                 } else {
                     array.array.shape()[0]
                 };
-                for index in self.config.indices(count) {
+                for index in self.config.indices(count, self.pass) {
                     let index = (!self.config.whole_array).then_some(index);
                     if items.send(Item::Array(array.clone(), index)).await.is_err() {
                         break;
@@ -350,14 +359,11 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
 }
 
 impl Config {
-    fn rng(&self) -> StdRng {
-        self.seed
-            .map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64)
-    }
-
-    fn indices(&self, count: u64) -> impl Iterator<Item = u64> {
+    fn indices(&self, count: u64, pass: u64) -> impl Iterator<Item = u64> {
         let stride = self.world_size as u64;
-        let mut rng = self.random_sampling.then(|| self.rng());
+        let mut rng = self
+            .random_sampling
+            .then(|| crate::source::sampling_rng(self.seed, pass, self.rank));
         let mut swaps = HashMap::new();
         (self.rank as u64..count)
             .step_by(self.world_size)
@@ -829,6 +835,7 @@ mod tests {
                     image_transform: Arc::new(None),
                     encoding: Default::default(),
                     max_connections: 1,
+                    pass: 0,
                 },
                 job_cache: &Default::default(),
             },

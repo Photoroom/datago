@@ -37,6 +37,7 @@ pub(crate) struct SourceContext {
     pub image_transform: Arc<Option<ARAwareTransform>>,
     pub encoding: ImageEncoding,
     pub max_connections: usize,
+    pub pass: u64,
 }
 
 pub(crate) struct CachedSourceContext<'a> {
@@ -88,6 +89,30 @@ pub(crate) trait Source<C = SourceContext>: Send + Sync + Sized + 'static {
     fn queue_capacity(&self, samples_buffer: usize) -> usize {
         samples_buffer * 2
     }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Start a fresh shuffle for each pass, mixing `pass` and `rank` into `seed`
+/// so restarting a client advances epochs and ranks do not hit the same shards
+/// in lockstep while keeping each `(seed, pass, rank)` tuple deterministic.
+pub(crate) fn sampling_rng(seed: Option<u64>, pass: u64, rank: usize) -> rand::rngs::StdRng {
+    use rand::{rngs::StdRng, SeedableRng};
+    seed.map_or_else(StdRng::from_os_rng, |seed| {
+        let mixed = splitmix64(seed)
+            ^ splitmix64(pass.wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(1))
+            ^ splitmix64(
+                (rank as u64)
+                    .wrapping_mul(0x94d0_49bb_1331_11eb)
+                    .wrapping_add(2),
+            );
+        StdRng::seed_from_u64(splitmix64(mixed))
+    })
 }
 
 /// Sources shard their samples over `world_size` ranks; one rank by default.
@@ -282,6 +307,7 @@ mod tests {
             image_transform: Arc::new(None),
             encoding: ImageEncoding::default(),
             max_connections: 1,
+            pass: 0,
         }
     }
 
@@ -393,5 +419,18 @@ mod tests {
         engine.close();
         assert!(engine.control.error().is_none());
         join(engine);
+    }
+
+    #[test]
+    fn sampling_rng_mixes_seed_pass_and_rank_without_trivial_collisions() {
+        use rand::RngCore;
+        let sample = |seed, pass, rank| sampling_rng(Some(seed), pass, rank).next_u64();
+
+        assert_eq!(sample(42, 0, 0), sample(42, 0, 0));
+        assert_ne!(sample(42, 0, 0), sample(43, 0, 0));
+        assert_ne!(sample(42, 0, 0), sample(42, 1, 0));
+        assert_ne!(sample(42, 0, 0), sample(42, 0, 1));
+        assert_ne!(sample(0, 1, 0), sample(1, 0, 0));
+        assert_ne!(sample(42, 1, 0), sample(42, 0, 1));
     }
 }

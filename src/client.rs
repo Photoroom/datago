@@ -246,6 +246,7 @@ impl DatagoClient {
                 jpeg_quality: self.jpeg_quality,
             },
             max_connections: self.max_connections,
+            pass: state.generation,
         };
         let job_cache = &self.runtime.as_ref().unwrap().job_cache;
         let cached = crate::source::CachedSourceContext {

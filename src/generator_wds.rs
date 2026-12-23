@@ -27,6 +27,7 @@ fn default_reference_image_type() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceWebDatasetConfig {
     pub url: String,
 
@@ -35,6 +36,7 @@ pub struct SourceWebDatasetConfig {
 
     #[serde(default)]
     pub random_sampling: bool,
+    pub seed: Option<u64>,
 
     #[serde(default)]
     pub concurrent_downloads: usize,
@@ -422,12 +424,17 @@ async fn tasks_from_shards(
     samples_metadata_tx: kanal::Sender<TarballSample>,
     config: &SourceWebDatasetConfig,
     retries: u8,
+    pass: u64,
 ) -> Result<(), String> {
     match get_url_list(&shared_client, config).await {
         Ok(mut task_list) => {
             // Shuffle the items if needed
             if config.random_sampling {
-                task_list.shuffle(&mut rand::rng());
+                task_list.shuffle(&mut crate::source::sampling_rng(
+                    config.seed,
+                    pass,
+                    config.rank,
+                ));
             }
 
             // Now submit all the tasks, making sure that not too many of them are in flight
@@ -520,6 +527,7 @@ pub(crate) struct WebDatasetSource {
     image_transform: Arc<Option<ARAwareTransform>>,
     encoding: ImageEncoding,
     retries: u8,
+    pass: u64,
 }
 
 impl Source<CachedSourceContext<'_>> for WebDatasetSource {
@@ -544,6 +552,7 @@ impl Source<CachedSourceContext<'_>> for WebDatasetSource {
             image_transform: context.settings.image_transform.clone(),
             encoding: context.settings.encoding,
             retries: max_retries_from_env(),
+            pass: context.settings.pass,
         })
     }
 
@@ -555,6 +564,7 @@ impl Source<CachedSourceContext<'_>> for WebDatasetSource {
             items,
             &self.config,
             self.retries,
+            self.pass,
         )
         .await
     }
@@ -611,6 +621,7 @@ mod tests {
                 image_transform: Arc::new(None),
                 encoding: ImageEncoding::default(),
                 max_connections: 16,
+                pass: 0,
             },
             job_cache: &Default::default(),
         };
@@ -906,6 +917,7 @@ mod tests {
                 url: format!("{}/listing", server.uri()),
                 reference_image_type: "jpg".into(),
                 random_sampling,
+                seed: None,
                 concurrent_downloads: 2,
                 rank: 0,
                 world_size: 1,
@@ -915,7 +927,7 @@ mod tests {
             let (sender, receiver) = kanal::bounded(2);
             let feeder =
                 tokio::spawn(
-                    async move { tasks_from_shards(http, None, sender, &config, 1).await },
+                    async move { tasks_from_shards(http, None, sender, &config, 1, 0).await },
                 );
             let received = (0..SAMPLE_COUNT)
                 .map(|_| receiver.recv_timeout(READ_TIMEOUT))
@@ -1047,6 +1059,7 @@ mod tests {
             url: format!("{}/listing", server.uri()),
             reference_image_type: "jpg".into(),
             random_sampling: false,
+            seed: None,
             concurrent_downloads: 1,
             rank: 0,
             world_size: 1,
