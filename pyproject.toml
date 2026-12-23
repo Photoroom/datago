@@ -55,7 +55,7 @@ profile = "release"
 # Include additional files
 include = ["LICENCE", "README.md"]
 # Exclude files
-exclude = []
+exclude = ["dist/**"]
 # Bindings type
 bindings = "pyo3"
 # Control the platform tag on linux
