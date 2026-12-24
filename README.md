@@ -522,6 +522,12 @@ respectively. `float32` supports RGB and RGBA and expects pixel values in
 `[0.0, 1.0]` (out-of-range values clamp when converting to RGB8). Other dtypes
 and shapes can be read in the default ndarray mode.
 
+For 8- and 16-bit images, `crop_and_resize` uses a single centered Lanczos3
+pass. Crop rounding and pixel values can differ from resize-then-crop.
+Files, DB and WebDataset resize with premultiplied alpha. Zarr resizes each
+channel independently, including when encoding to PNG. Explicit RGB8 conversion
+still composites grayscale-with-alpha and RGBA onto gray **after** resizing.
+
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
