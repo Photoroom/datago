@@ -191,8 +191,13 @@ impl ImageSpec {
                     let top = top0 + iy * tile_size;
                     let left = left0 + ix * tile_size;
                     if pyramid.multicrop_min_tile_std > 0.0
-                        && self.tile_max_channel_std(bytes, top, left, tile_size)
-                            < f64::from(pyramid.multicrop_min_tile_std)
+                        && !self.tile_passes(
+                            bytes,
+                            top,
+                            left,
+                            tile_size,
+                            f64::from(pyramid.multicrop_min_tile_std),
+                        )
                     {
                         continue;
                     }
@@ -310,6 +315,43 @@ impl ImageSpec {
         out
     }
 
+    fn normalized_std(sum: f64, sum_sq: f64, count: f64, scale: f64) -> f64 {
+        (sum_sq / count - (sum / count).powi(2)).max(0.0).sqrt() / scale
+    }
+
+    fn tile_passes(self, bytes: &[u8], top: u32, left: u32, size: u32, threshold: f64) -> bool {
+        // Up to 2^21 pixels, even the sum of uint16 squares fits exactly in
+        // f64 (53 bits), so integer accumulation preserves threshold decisions.
+        if !matches!(self.layout, ImageLayout::Chw)
+            || !matches!(
+                self.color,
+                ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16
+            )
+            || u64::from(size).pow(2) > 1 << 21
+        {
+            return self.tile_max_channel_std(bytes, top, left, size) >= threshold;
+        }
+        let width = self.width as usize;
+        let size = size as usize;
+        let n = (size * size) as f64;
+        let (words, _) = bytes.as_chunks::<2>();
+        words
+            .chunks_exact(width * self.height as usize)
+            .any(|plane| {
+                let mut sum = 0u64;
+                let mut sum_sq = 0u64;
+                for y in top as usize..top as usize + size {
+                    let start = y * width + left as usize;
+                    for &word in &plane[start..start + size] {
+                        let x = u32::from(u16::from_ne_bytes(word));
+                        sum += u64::from(x);
+                        sum_sq += u64::from(x * x);
+                    }
+                }
+                Self::normalized_std(sum as f64, sum_sq as f64, n, 65535.0) >= threshold
+            })
+    }
+
     /// Max per-channel population std in [0, 1] full-scale units over a tile.
     fn tile_max_channel_std(self, bytes: &[u8], top: u32, left: u32, tile_size: u32) -> f64 {
         let channels = usize::from(self.color.channel_count());
@@ -358,7 +400,7 @@ impl ImageSpec {
                         sum_sq += v * v;
                     }
                 }
-                (sum_sq / count - (sum / count).powi(2)).max(0.0).sqrt() / scale
+                Self::normalized_std(sum, sum_sq, count, scale)
             })
             .fold(0.0, f64::max)
     }
@@ -818,6 +860,33 @@ mod tests {
         let (_, tile) = out.iter().find(|(id, _)| id == "fov0#s16_r2_c3").unwrap();
         let first_px_ch0 = u16::from_ne_bytes([tile.data[0], tile.data[1]]);
         assert_eq!(first_px_ch0, (2 * 4 + 3) * 500);
+    }
+
+    #[test]
+    fn planar_u16_gate_matches_full_scan_at_threshold() {
+        // Only the last channel varies. Use an off-center crop with a bright
+        // background to exercise plane offsets and large sums of squares.
+        for channels in 1..=4 {
+            let spec = ImageSpec::new(
+                ImageLayout::Chw,
+                &[channels, 132, 135],
+                "uint16",
+                ImageEncoding::default(),
+            )
+            .unwrap();
+            let mut bytes = vec![255; channels as usize * 132 * 135 * 2];
+            let last = (channels as usize - 1) * 132 * 135;
+            for y in 2..130 {
+                let offset = (last + y * 135 + 3) * 2;
+                bytes[offset..offset + 2].copy_from_slice(&0u16.to_ne_bytes());
+            }
+            for size in [127, 128] {
+                let std = spec.tile_max_channel_std(&bytes, 2, 3, size);
+                assert!(std > 0.0);
+                assert!(spec.tile_passes(&bytes, 2, 3, size, std));
+                assert!(!spec.tile_passes(&bytes, 2, 3, size, std.next_up()));
+            }
+        }
     }
 
     #[tokio::test]
