@@ -888,6 +888,34 @@ mod tests {
         assert_eq!(result.height(), 224);
     }
 
+    #[tokio::test]
+    async fn standard_rgba16_resize_ignores_hidden_color() {
+        let config: ImageTransformConfig = serde_json::from_str(
+            r#"{
+            "crop_and_resize":true,"default_image_size":2,"downsampling_ratio":1,
+            "min_aspect_ratio":1,"max_aspect_ratio":1
+        }"#,
+        )
+        .unwrap();
+        let image = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(6, 4, |x, _| {
+            if x % 2 == 0 {
+                image::Rgba([65535, 0, 0, 0])
+            } else {
+                image::Rgba([0, 65535, 0, 65535])
+            }
+        }));
+        let output = config
+            .get_ar_aware_transform()
+            .crop_and_resize(&image, None)
+            .await;
+        assert_eq!(output.dimensions(), (2, 2));
+        for pixel in output.as_rgba16().unwrap().pixels() {
+            assert_eq!(pixel[0], 0);
+            assert!(pixel[1] > 65000);
+            assert!((1..65535).contains(&pixel[3]));
+        }
+    }
+
     #[test]
     fn test_image_to_dyn_image_rgb() {
         let width = 10;

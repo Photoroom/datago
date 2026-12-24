@@ -284,3 +284,29 @@ async fn incomplete_s3_credentials_fail_collection_passes() {
         assert!(error.contains("Missing SecretAccessKey"), "{error}");
     }
 }
+
+#[tokio::test]
+async fn failed_chunk_reads_are_fatal_even_after_opening_metadata() {
+    let (_env, s3) = mock_s3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("remote.txt");
+    std::fs::write(&manifest, "s3://bucket/fov_0403.zarr").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/bucket/fov_0403.zarr/0/0.0"))
+        .respond_with(ResponseTemplate::new(400))
+        .with_priority(1)
+        .mount(&s3)
+        .await;
+    mount_image(&s3, "/bucket/fov_0403.zarr", &[1, 2, 3]).await;
+    for whole in [true, false] {
+        let reader = multi_reader(json!({"store": manifest, "whole_array": whole}));
+        let error = reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("S3 read failed") && error.contains("400"),
+            "{error}"
+        );
+    }
+}
