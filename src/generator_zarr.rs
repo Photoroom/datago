@@ -24,6 +24,7 @@ use zarrs::storage::storage_adapter::async_to_sync::{
     AsyncToSyncBlockOn, AsyncToSyncStorageAdapter,
 };
 use zarrs::storage::{
+    AsyncMaybeBytesIterator, AsyncReadableStorage, AsyncReadableStorageTraits, MaybeBytes,
     MaybeBytesIterator, ReadableStorage, ReadableStorageTraits, StorageError, StoreKey,
 };
 use zarrs_object_store::object_store::{
@@ -186,7 +187,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
     fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         let config = &options.source;
         check_partition(config.rank, config.world_size)?;
-        let mut s3 = S3Pool::default();
+        let mut s3 = S3Pool::new(context.settings.max_connections.max(1));
         let remote_store = config.store.starts_with("s3://");
         let is_manifest = config.store.ends_with(".txt")
             && (remote_store || !LocalPath::new(&config.store).is_dir());
@@ -319,12 +320,19 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
         let reader = self.reader.clone();
         let collection = self.collection.clone();
         let root = self.config.store.clone();
-        let (id, data) = tokio::task::spawn_blocking(move || match item {
-            Item::WholeStore(store) => reader.open_child(&store, &collection, &root)?.read(None),
-            Item::Array(array, index) => array.read(index),
-        })
-        .await
-        .map_err(|e| LoadError::Fatal(format!("Zarr load failed: {e}")))??;
+        let (id, data) = match item {
+            Item::WholeStore(store) if store.location.starts_with("s3://") => {
+                reader.load_async_whole(&store, &collection, &root).await?
+            }
+            item => tokio::task::spawn_blocking(move || match item {
+                Item::WholeStore(store) => {
+                    reader.open_child(&store, &collection, &root)?.read(None)
+                }
+                Item::Array(array, index) => array.read(index),
+            })
+            .await
+            .map_err(|e| LoadError::Fatal(format!("Zarr load failed: {e}")))??,
+        };
         let (array, image) = match data {
             SampleData::Array(array) => (Some(array), ImagePayload::default()),
             SampleData::Image(image) => {
@@ -392,6 +400,113 @@ enum OpenError {
 type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
 impl StoreReader {
+    async fn load_async_whole(
+        &self,
+        spec: &StoreSpec,
+        collection: &CollectionProgress,
+        root: &str,
+    ) -> Result<(String, SampleData), LoadError> {
+        let failure = Arc::new(OnceLock::new());
+        let storage = self
+            .async_storage(&spec.location, failure.clone(), self.cache.as_ref())
+            .map_err(|error| match error {
+                OpenError::Fatal(e) => LoadError::Fatal(e),
+                OpenError::Missing(e) | OpenError::Invalid(e) => {
+                    log::warn!("skipping Zarr store {}: {e}", spec.location);
+                    collection.record_skip(e, root)
+                }
+            })?;
+        let array = Array::async_open(storage, &self.path)
+            .await
+            .map_err(|error| {
+                if let Some(e) = failure.get() {
+                    return LoadError::Fatal(e.clone());
+                }
+                let message = format!("cannot open {} in {}: {error}", self.path, spec.location);
+                log::warn!("skipping Zarr store {}: {message}", spec.location);
+                collection.record_skip(message, root)
+            })?;
+        let dtype = validate_dtype(array.data_type().name()).map_err(|e| {
+            log::warn!("skipping Zarr store {}: {e}", spec.location);
+            collection.record_skip(e, root)
+        })?;
+        let shape = array.shape().to_vec();
+        let image = self
+            .image_layout
+            .map(|layout| ImageSpec::new(layout, &shape, dtype.as_ref(), self.encoding))
+            .transpose()
+            .map_err(|e| {
+                log::warn!("skipping Zarr store {}: {e}", spec.location);
+                collection.record_skip(e, root)
+            })?;
+        collection.record_open();
+        let id = if self.path == "/" {
+            spec.id.clone()
+        } else {
+            format!("{}{}", spec.id, self.path)
+        };
+        let subset = array.subset_all();
+        let result = if subset.is_empty() {
+            Ok(Vec::new())
+        } else {
+            array
+                .async_retrieve_array_subset(&subset)
+                .await
+                .and_then(|bytes| Ok(bytes.into_fixed()?.into_owned()))
+        };
+        if let Some(failure) = failure.get() {
+            return Err(LoadError::Fatal(failure.clone()));
+        }
+        let bytes = result.map_err(|error| {
+            log::warn!("skipping Zarr sample {id}: {error}");
+            LoadError::Skip
+        })?;
+        let data = match image {
+            Some(spec) => SampleData::Image(spec.decode(&bytes).map_err(|e| {
+                log::warn!("skipping Zarr image {id}: {e}");
+                LoadError::Skip
+            })?),
+            None => SampleData::Array(ArrayPayload {
+                data: Arc::new(bytes),
+                shape,
+                dtype,
+            }),
+        };
+        Ok((id, data))
+    }
+
+    fn async_storage(
+        &self,
+        location: &str,
+        failure: Arc<OnceLock<String>>,
+        cache: Option<&Arc<DiskCache>>,
+    ) -> Result<AsyncReadableStorage, OpenError> {
+        let (name, prefix) = s3_location(location)
+            .map_err(|e| OpenError::Invalid(format!("invalid S3 store {location}: {e}")))?;
+        let bucket =
+            self.s3.lock().unwrap().bucket(&name).map_err(|e| {
+                OpenError::Fatal(format!("cannot initialize S3 for {location}: {e}"))
+            })?;
+        let client: Arc<dyn ObjectStore> = bucket.client.clone();
+        let store = Arc::new(AsyncObjectStore::new(PrefixStore::new(client, prefix)));
+        let mut store: AsyncReadableStorage = Arc::new(AsyncS3Store {
+            store,
+            runtime: bucket.runtime,
+        });
+        if let Some(cache) = cache {
+            store = Arc::new(AsyncCachedStore {
+                store,
+                cache: cache.clone(),
+                namespace: location.trim_end_matches('/').into(),
+            });
+        }
+        Ok(Arc::new(AsyncS3ReadMonitor {
+            store,
+            failure,
+            context: format!("S3 read failed for array {} in {location}", self.path),
+        }))
+    }
+
     fn open_child(
         &self,
         spec: &StoreSpec,
@@ -448,26 +563,7 @@ impl StoreReader {
                 "array needs a leading sample axis".into(),
             ));
         }
-        let dtype = array.data_type().name();
-        if !matches!(
-            dtype.as_str(),
-            "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-                | "float16"
-                | "float32"
-                | "float64"
-                | "bool"
-        ) {
-            return Err(OpenError::Invalid(format!(
-                "unsupported array dtype {dtype}"
-            )));
-        }
+        let dtype = validate_dtype(array.data_type().name()).map_err(OpenError::Invalid)?;
         let shape = if self.whole_array {
             array.shape()
         } else {
@@ -509,16 +605,11 @@ impl StoreReader {
                 .map_err(|e| OpenError::Invalid(format!("cannot open store {location}: {e}")))?;
             return Ok(Arc::new(store));
         }
-        let (name, prefix) = s3_location(location)
-            .map_err(|e| OpenError::Invalid(format!("invalid S3 store {location}: {e}")))?;
-        let bucket =
-            self.s3.lock().unwrap().bucket(&name).map_err(|e| {
-                OpenError::Fatal(format!("cannot initialize S3 for {location}: {e}"))
-            })?;
-        let client: Arc<dyn ObjectStore> = bucket.client.clone();
-        let store = AsyncObjectStore::new(PrefixStore::new(client, prefix));
+        // Slice decoders block outside Tokio. Reuse the async request and error
+        // handling, but keep cache reads on the calling blocking thread.
+        let remote = self.async_storage(location, failure, None)?;
         let mut store: ReadableStorage =
-            Arc::new(AsyncToSyncStorageAdapter::new(Arc::new(store), bucket));
+            Arc::new(AsyncToSyncStorageAdapter::new(remote, BlockingReader));
         if let Some(cache) = &self.cache {
             store = Arc::new(CachedStore {
                 store,
@@ -526,11 +617,7 @@ impl StoreReader {
                 namespace: location.trim_end_matches('/').into(),
             });
         }
-        Ok(Arc::new(S3ReadMonitor {
-            store,
-            failure,
-            context: format!("S3 read failed for array {} in {location}", self.path),
-        }))
+        Ok(store)
     }
 
     fn discover(&self, location: &str) -> Result<Vec<StoreSpec>, StoreError> {
@@ -641,8 +728,8 @@ impl OpenArray {
     }
 }
 
-#[derive(Default)]
 struct S3Pool {
+    max_requests: usize,
     runtime: Option<Arc<S3Runtime>>,
     clients: HashMap<String, Arc<AmazonS3>>,
 }
@@ -659,6 +746,14 @@ fn s3_location(location: &str) -> Result<(String, Path), StoreError> {
 }
 
 impl S3Pool {
+    fn new(max_requests: usize) -> Self {
+        Self {
+            max_requests,
+            runtime: None,
+            clients: HashMap::new(),
+        }
+    }
+
     fn bucket(&mut self, name: &str) -> Result<S3Bucket, StoreError> {
         let client = match self.clients.entry(name.into()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -667,16 +762,206 @@ impl S3Pool {
             )),
         };
         if self.runtime.is_none() {
+            let workers = num_cpus::get().clamp(2, 4).min(self.max_requests.max(1));
             let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(workers)
                 .enable_all()
                 .build()?;
-            self.runtime = Some(Arc::new(S3Runtime(Some(runtime))));
+            self.runtime = Some(Arc::new(S3Runtime::new(runtime, self.max_requests)));
         }
         Ok(S3Bucket {
             client: client.clone(),
             runtime: self.runtime.as_ref().unwrap().clone(),
         })
+    }
+}
+
+fn validate_dtype(dtype: String) -> Result<String, String> {
+    if !matches!(
+        dtype.as_str(),
+        "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "float16"
+            | "float32"
+            | "float64"
+            | "bool"
+    ) {
+        return Err(format!("unsupported array dtype {dtype}"));
+    }
+    Ok(dtype)
+}
+
+struct AsyncS3Store {
+    store: Arc<AsyncObjectStore<PrefixStore<Arc<dyn ObjectStore>>>>,
+    runtime: Arc<S3Runtime>,
+}
+
+#[async_trait::async_trait]
+impl AsyncReadableStorageTraits for AsyncS3Store {
+    async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        let store = self.store.clone();
+        let key = key.clone();
+        self.runtime
+            .run(1, async move { store.get(&key).await })
+            .await
+    }
+
+    async fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+    ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+        let mut ranges = byte_ranges.peekable();
+        let first = ranges.next();
+        if first == Some(ByteRange::FromStart(0, None)) && ranges.peek().is_none() {
+            let bytes = self.get(key).await?;
+            return Ok(bytes.map(|b| stream::iter([Ok(b)]).boxed()));
+        }
+        let store = self.store.clone();
+        let key = key.clone();
+        let ranges: Vec<_> = first.into_iter().chain(ranges).collect();
+        // object_store may issue concurrent GETs for non-contiguous ranges.
+        // Reserve the entire batch atomically, splitting requests larger than
+        // the pool so even a one-connection reader can make progress.
+        let batch_size = self.runtime.max_requests;
+        let parts = self
+            .runtime
+            .run(ranges.len().clamp(1, batch_size), async move {
+                let mut parts = Vec::with_capacity(ranges.len());
+                for batch in ranges.chunks(batch_size) {
+                    let Some(results) = store
+                        .get_partial_many(&key, Box::new(batch.iter().copied()))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    parts.extend(results.collect::<Vec<_>>().await);
+                }
+                Ok(Some(parts))
+            })
+            .await?;
+        Ok(parts.map(|parts| stream::iter(parts).boxed()))
+    }
+
+    async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        let store = self.store.clone();
+        let key = key.clone();
+        self.runtime
+            .run(1, async move { store.size_key(&key).await })
+            .await
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        self.store.supports_get_partial()
+    }
+}
+
+struct AsyncCachedStore {
+    namespace: String,
+    store: AsyncReadableStorage,
+    cache: Arc<DiskCache>,
+}
+
+#[async_trait::async_trait]
+impl AsyncReadableStorageTraits for AsyncCachedStore {
+    async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        let cache_key = format!("{}/{}", self.namespace, key.as_str());
+        let cache = self.cache.clone();
+        let lookup_key = cache_key.clone();
+        if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || cache.get(&lookup_key)).await {
+            return Ok(Some(bytes));
+        }
+        let bytes = self.store.get(key).await?;
+        if let Some(bytes) = &bytes {
+            self.cache.insert(&cache_key, bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    async fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+    ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+        let mut ranges = byte_ranges.peekable();
+        let first = ranges.next();
+        if first != Some(ByteRange::FromStart(0, None)) || ranges.peek().is_some() {
+            return self
+                .store
+                .get_partial_many(key, Box::new(first.into_iter().chain(ranges)))
+                .await;
+        }
+        let bytes = self.get(key).await?;
+        Ok(bytes.map(|b| stream::iter([Ok(b)]).boxed()))
+    }
+
+    async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        self.store.size_key(key).await
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        self.store.supports_get_partial()
+    }
+}
+
+// Record failures before codecs can wrap them as decode errors.
+struct AsyncS3ReadMonitor {
+    context: String,
+    store: AsyncReadableStorage,
+    failure: Arc<OnceLock<String>>,
+}
+
+impl AsyncS3ReadMonitor {
+    fn record(&self, error: &StorageError) {
+        self.failure
+            .get_or_init(|| format!("{}: {error}", self.context));
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncReadableStorageTraits for AsyncS3ReadMonitor {
+    async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        self.store.get(key).await.inspect_err(|e| self.record(e))
+    }
+
+    async fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+    ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+        let result = self
+            .store
+            .get_partial_many(key, byte_ranges)
+            .await
+            .inspect_err(|e| self.record(e))?;
+        let failure = self.failure.clone();
+        let context = self.context.clone();
+        Ok(result.map(|bytes| {
+            bytes
+                .map(move |part| {
+                    part.inspect_err(|e| {
+                        failure.get_or_init(|| format!("{context}: {e}"));
+                    })
+                })
+                .boxed()
+        }))
+    }
+
+    async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        self.store
+            .size_key(key)
+            .await
+            .inspect_err(|e| self.record(e))
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        self.store.supports_get_partial()
     }
 }
 
@@ -722,6 +1007,17 @@ struct CachedStore {
 }
 
 impl ReadableStorageTraits for CachedStore {
+    fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        let cache_key = format!("{}/{}", self.namespace, key.as_str());
+        match self.cache.get(&cache_key) {
+            Some(bytes) => Ok(Some(bytes)),
+            None => Ok(self
+                .store
+                .get(key)?
+                .inspect(|bytes| self.cache.insert(&cache_key, bytes.clone()))),
+        }
+    }
+
     fn get_partial_many<'a>(
         &'a self,
         key: &StoreKey,
@@ -734,15 +1030,9 @@ impl ReadableStorageTraits for CachedStore {
                 .store
                 .get_partial_many(key, Box::new(first.into_iter().chain(ranges)));
         }
-        let cache_key = format!("{}/{}", self.namespace, key.as_str());
-        let bytes = match self.cache.get(&cache_key) {
-            Some(bytes) => Some(bytes),
-            None => self
-                .store
-                .get(key)?
-                .inspect(|bytes| self.cache.insert(&cache_key, bytes.clone())),
-        };
-        Ok(bytes.map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _))
+        Ok(self
+            .get(key)?
+            .map(|bytes| Box::new(std::iter::once(Ok(bytes))) as _))
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
@@ -754,50 +1044,60 @@ impl ReadableStorageTraits for CachedStore {
     }
 }
 
-// Record errors at the store boundary: codecs and the shared chunk cache can
-// wrap storage failures and decode failures in the same ArrayError variant.
-struct S3ReadMonitor {
-    context: String,
-    store: ReadableStorage,
-    failure: Arc<OnceLock<String>>,
-}
+struct BlockingReader;
 
-impl S3ReadMonitor {
-    fn record(&self, error: &StorageError) {
-        self.failure
-            .get_or_init(|| format!("{}: {error}", self.context));
-    }
-}
-
-impl ReadableStorageTraits for S3ReadMonitor {
-    fn get_partial_many<'a>(
-        &'a self,
-        key: &StoreKey,
-        ranges: ByteRangeIterator<'a>,
-    ) -> Result<MaybeBytesIterator<'a>, StorageError> {
-        let result = self
-            .store
-            .get_partial_many(key, ranges)
-            .inspect_err(|e| self.record(e))?;
-        Ok(result
-            .map(|bytes| Box::new(bytes.map(|part| part.inspect_err(|e| self.record(e)))) as _))
-    }
-
-    fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
-        self.store.size_key(key).inspect_err(|e| self.record(e))
-    }
-
-    fn supports_get_partial(&self) -> bool {
-        self.store.supports_get_partial()
-    }
-}
-
-// One I/O runtime drives requests from all synchronous Zarr decoders in a pass.
-struct S3Runtime(Option<tokio::runtime::Runtime>);
-
-impl AsyncToSyncBlockOn for S3Bucket {
+impl AsyncToSyncBlockOn for BlockingReader {
     fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let _guard = self.runtime.0.as_ref().unwrap().enter();
+        futures::executor::block_on(future)
+    }
+}
+
+// One I/O runtime and request budget across all buckets in a pass.
+struct S3Runtime {
+    runtime: Option<tokio::runtime::Runtime>,
+    permits: Arc<tokio::sync::Semaphore>,
+    max_requests: usize,
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl S3Runtime {
+    fn new(runtime: tokio::runtime::Runtime, max_requests: usize) -> Self {
+        Self {
+            runtime: Some(runtime),
+            permits: Arc::new(tokio::sync::Semaphore::new(max_requests)),
+            max_requests,
+        }
+    }
+
+    async fn run<F, T>(&self, requests: usize, future: F) -> Result<T, StorageError>
+    where
+        F: Future<Output = Result<T, StorageError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permits = self.permits.clone();
+        let mut handle = AbortOnDrop(self.runtime.as_ref().unwrap().spawn(async move {
+            let _permit = permits
+                .acquire_many(requests as u32)
+                .await
+                .expect("S3 semaphore closed");
+            future.await
+        }));
+        (&mut handle.0)
+            .await
+            .map_err(|e| StorageError::Other(format!("S3 I/O task failed: {e}")))?
+    }
+}
+
+impl S3Bucket {
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let _guard = self.runtime.runtime.as_ref().unwrap().enter();
         futures::executor::block_on(future)
     }
 }
@@ -805,7 +1105,7 @@ impl AsyncToSyncBlockOn for S3Bucket {
 impl Drop for S3Runtime {
     fn drop(&mut self) {
         // The last reader can be dropped inside the worker runtime.
-        self.0.take().unwrap().shutdown_background();
+        self.runtime.take().unwrap().shutdown_background();
     }
 }
 
@@ -1087,5 +1387,84 @@ mod tests {
             assert_eq!(array.data.as_slice(), &[i as u8 + 1]);
         }
         assert_eq!(store.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn shard_ranges_larger_than_request_budget_keep_order() {
+        let client: Arc<dyn ObjectStore> =
+            Arc::new(zarrs_object_store::object_store::memory::InMemory::new());
+        client
+            .put(&Path::from("shard"), b"abcdef".to_vec().into())
+            .await
+            .unwrap();
+        let store = AsyncS3Store {
+            store: Arc::new(AsyncObjectStore::new(PrefixStore::new(
+                client,
+                Path::default(),
+            ))),
+            runtime: Arc::new(S3Runtime::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .build()
+                    .unwrap(),
+                1,
+            )),
+        };
+        let key = StoreKey::try_from("shard").unwrap();
+        let ranges = [ByteRange::Suffix(2), ByteRange::from(1..3)];
+        let parts = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.get_partial_many(&key, Box::new(ranges.into_iter())),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].as_ref().unwrap().as_ref(), b"ef");
+        assert_eq!(parts[1].as_ref().unwrap().as_ref(), b"bc");
+    }
+
+    #[tokio::test]
+    async fn cancelling_async_s3_run_aborts_io_task_and_releases_permit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = S3Runtime::new(rt, 1);
+        let permits = &runtime.permits;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
+        struct SignalDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SignalDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let mut task = Box::pin(runtime.run(1, async move {
+            let _guard = SignalDrop(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<Result<(), StorageError>>().await
+        }));
+        // Drive until the spawned task holds the sole permit and awaits pending().
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        started_rx.await.unwrap();
+        assert!(permits.try_acquire().is_err());
+
+        drop(task);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("spawned S3 task was not aborted on drop")
+            .unwrap();
+        // Wait briefly for the aborted task's permit drop to complete.
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), permits.acquire())
+            .await
+            .expect("semaphore permit was not released after abort")
+            .unwrap();
     }
 }
