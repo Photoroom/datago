@@ -353,7 +353,10 @@ def test_successful_shard_limit_does_not_turn_feeder_shutdown_into_error(monkeyp
             client.stop()
 
 
-def test_missing_tar_padding_only_discards_cache_entry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("namespace", [None, "release-1"])
+def test_missing_tar_padding_only_discards_cache_entry(
+    tmp_path, monkeypatch, namespace
+):
     monkeypatch.setenv("DATAGO_MAX_RETRIES", "1")
     archive = io.BytesIO()
     image = io.BytesIO()
@@ -381,6 +384,7 @@ def test_missing_tar_padding_only_discards_cache_entry(tmp_path, monkeypatch):
                         "reference_image_type": "png",
                         "cache_dir": str(tmp_path),
                         "cache_max_bytes": len(body),
+                        "cache_namespace": namespace,
                     },
                     "limit": 10,
                     "samples_buffer_size": 1,

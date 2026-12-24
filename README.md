@@ -173,7 +173,7 @@ and `"cache_max_bytes": 1073741824` give one client a 1 GiB disk budget.
 | WebDataset | Complete tar shards, keyed by their complete URL | Shard listings on every pass and incomplete downloads on retry |
 | Zarr on S3 | Whole metadata and chunk objects | Partial reads, including shard ranges |
 
-Every new client starts cold. Keep the remote objects immutable while reusing a
+By default every new client starts cold. Keep the remote objects immutable while reusing a
 client. For DB payloads and S3 objects, a background writer evicts the least
 recently used entries. A busy writer skips new entries. Missing Zarr chunks are
 looked up again. DB payload URLs must stay stable across passes for hits. The
@@ -185,9 +185,30 @@ completed shards in place. A shard that does not fit still streams normally.
 Each rank downloads the full shard and filters samples while reading it. With
 eight ranks and one client per rank, the same shard can occupy eight local copies.
 
-Budget scratch space per client across workers and ranks. Each cached object uses
+In this default mode, budget scratch space per client across workers and ranks. Each cached object uses
 one file descriptor. The OS releases anonymous files when the last handle closes,
 including on abrupt worker exit.
+
+#### Sharing immutable downloads across ranks
+
+For a fixed snapshot, add `"cache_namespace": "images-v12"` alongside
+`cache_dir` and `cache_max_bytes` in each rank's `source_config`. Use a
+private, trusted local directory with advisory locking and atomic rename.
+All ranks should use the same byte budget. Shared entries survive client exit.
+
+**Rotate the namespace when data, endpoints or access rights change.** A
+cache hit reads the local payload without a remote version or permission
+check. Only share within one trust boundary. The namespace identifies the
+snapshot, and the key includes the source scope and complete URL or object
+path. Zarr array metadata still comes from S3 on every open. WebDataset
+bearer-token changes also start a fresh scope.
+
+The budget covers payload bytes across namespaces in `.datago-v1`, including
+in-progress reservations. Allow extra space for filesystem overhead, headers
+and evicted files still held open by readers. Writers reclaim older entries
+under pressure. Opening the shared cache scans this directory and cleans up
+abandoned downloads. Concurrent misses can download the same object twice,
+but readers only see complete, atomically published files.
 
 Start the client inside the worker when using multiprocessing. A client already used
 in the parent raises an error if read or restarted after `fork`. Use `spawn` to give

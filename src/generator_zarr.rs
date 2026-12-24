@@ -852,6 +852,15 @@ impl AsyncReadableStorageTraits for AsyncS3Store {
     }
 }
 
+// Shared payloads require an immutable dataset version. Still consult the
+// remote store for array metadata and permissions on every open.
+fn is_metadata(key: &StoreKey) -> bool {
+    matches!(
+        key.as_str().rsplit('/').next(),
+        Some("zarr.json" | ".zarray" | ".zattrs" | ".zgroup" | ".zmetadata")
+    )
+}
+
 struct AsyncCachedStore {
     namespace: String,
     store: AsyncReadableStorage,
@@ -861,6 +870,9 @@ struct AsyncCachedStore {
 #[async_trait::async_trait]
 impl AsyncReadableStorageTraits for AsyncCachedStore {
     async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        if self.cache.is_shared() && is_metadata(key) {
+            return self.store.get(key).await;
+        }
         let cache_key = format!("{}/{}", self.namespace, key.as_str());
         let cache = self.cache.clone();
         let lookup_key = cache_key.clone();
@@ -998,6 +1010,9 @@ struct CachedStore {
 
 impl ReadableStorageTraits for CachedStore {
     fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        if self.cache.is_shared() && is_metadata(key) {
+            return self.store.get(key);
+        }
         let cache_key = format!("{}/{}", self.namespace, key.as_str());
         match self.cache.get(&cache_key) {
             Some(bytes) => Ok(Some(bytes)),
@@ -1325,7 +1340,7 @@ mod tests {
             namespace: "example".into(),
             store: remote.clone(),
             cache: crate::disk_cache::JobCache::default()
-                .open("fixture", dir.path(), 1024)
+                .open("fixture", dir.path(), 1024, None)
                 .unwrap(),
         };
         let ranges = [ByteRange::from(3..5), ByteRange::Suffix(1)];

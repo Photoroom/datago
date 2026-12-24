@@ -195,7 +195,14 @@ async fn pull_tarballs(
         while stage.is_some() {
             match shard_chunk(&mut response, &mut stage).await {
                 Ok(Some(_)) => continue,
-                Ok(None) => stage.take().unwrap().publish(url.to_owned()),
+                Ok(None) => {
+                    let file = stage.take().unwrap();
+                    let key = url.to_owned();
+                    // Shared publication may wait on another rank's directory lock.
+                    if let Err(e) = tokio::task::spawn_blocking(move || file.publish(key)).await {
+                        log::warn!("cache publication task failed: {e}");
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -539,7 +546,10 @@ impl Source<CachedSourceContext<'_>> for WebDatasetSource {
     fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         check_partition(options.source.rank, options.source.world_size)?;
         // Shard keys are complete URLs. Changing the bearer token starts a fresh cache.
-        let cache = options.cache(context.job_cache, Some(&options.source.auth_token))?;
+        let cache = options.cache(
+            context.job_cache,
+            Some(&format!("wds:{}", options.source.auth_token)),
+        )?;
         let mut config = options.source;
         if config.concurrent_downloads == 0 {
             info!("WDS: Defaulting to {DEFAULT_CONCURRENT_DOWNLOADS} concurrent_downloads");
