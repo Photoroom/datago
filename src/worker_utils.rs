@@ -51,7 +51,7 @@ pub(crate) struct WorkerReport {
 /// Input, task completion, and output backpressure all observe cancellation.
 /// After input ends we keep selecting task completion against cancellation;
 /// there is no separate, uncancellable final drain.
-pub(crate) async fn run_worker<M, F, Fut>(
+pub(crate) async fn run_worker<M, F, Fut, Batch>(
     metadata_rx: &kanal::Receiver<M>,
     samples_tx: kanal::Sender<Option<Sample>>,
     max_tasks: usize,
@@ -62,9 +62,11 @@ pub(crate) async fn run_worker<M, F, Fut>(
 where
     M: Send + 'static,
     F: Fn(M) -> Fut,
-    Fut: Future<Output = Result<Sample, LoadError>> + Send + 'static,
+    Fut: Future<Output = Result<Batch, LoadError>> + Send + 'static,
+    Batch: IntoIterator<Item = Sample> + Send + 'static,
+    Batch::IntoIter: Send,
 {
-    let mut tasks = JoinSet::new();
+    let mut tasks: JoinSet<Result<Batch, LoadError>> = JoinSet::new();
     let mut input_finished = false;
     let mut delivered = 0;
     let mut skipped = 0;
@@ -77,7 +79,7 @@ where
     let metadata = metadata_rx.as_async().recv();
     tokio::pin!(metadata);
 
-    let end = loop {
+    let end = 'worker: loop {
         if delivered == limit {
             break WorkerEnd::LimitReached;
         }
@@ -89,16 +91,20 @@ where
             _ = cancel.cancelled() => break WorkerEnd::Cancelled,
             result = tasks.join_next(), if !tasks.is_empty() => {
                 match result {
-                    Some(Ok(Ok(sample))) => {
-                        let sent = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => break WorkerEnd::Cancelled,
-                            sent = samples_tx.as_async().send(Some(sample)) => sent,
-                        };
-                        if sent.is_err() {
-                            break WorkerEnd::Cancelled;
+                    Some(Ok(Ok(samples))) => {
+                        let before = delivered;
+                        for sample in samples.into_iter().take(limit - delivered) {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break 'worker WorkerEnd::Cancelled,
+                                sent = samples_tx.as_async().send(Some(sample)) => sent,
+                            };
+                            if sent.is_err() {
+                                break 'worker WorkerEnd::Cancelled;
+                            }
+                            delivered += 1;
                         }
-                        delivered += 1;
+                        if delivered == before { skipped += 1; }
                     }
                     Some(Ok(Err(LoadError::Skip))) => skipped += 1,
                     Some(Ok(Err(LoadError::Fatal(message)))) => return Err(message),
@@ -169,7 +175,7 @@ mod tests {
                 if id % 3 == 0 {
                     Err(LoadError::Skip)
                 } else {
-                    Ok(sample(id))
+                    Ok(vec![sample(id)])
                 }
             },
         )
@@ -206,7 +212,7 @@ mod tests {
             &CancellationToken::new(),
             |id| {
                 started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                async move { Ok(sample(id)) }
+                async move { Ok(vec![sample(id)]) }
             },
         )
         .await
@@ -229,7 +235,7 @@ mod tests {
             4,
             10,
             &cancel,
-            |_: usize| std::future::pending::<Result<Sample, LoadError>>(),
+            |_: usize| std::future::pending::<Result<Vec<Sample>, LoadError>>(),
         ));
         // Poll through the buffered item and end of input, leaving one load pending.
         assert!(futures::poll!(worker.as_mut()).is_pending());
@@ -255,7 +261,7 @@ mod tests {
         let worker = tokio::spawn(async move {
             run_worker(&metadata_rx, samples_tx, 1, 10, &worker_cancel, move |id| {
                 started_tx.send(()).unwrap();
-                async move { Ok(sample(id)) }
+                async move { Ok(vec![sample(id)]) }
             })
             .await
         });
@@ -284,7 +290,7 @@ mod tests {
                 if id == 0 {
                     prepared.notify_one();
                 }
-                Ok(sample(id))
+                Ok(vec![sample(id)])
             }
         }));
 
@@ -323,7 +329,7 @@ mod tests {
             &cancel,
             |id: usize| {
                 processed.lock().unwrap().push(id);
-                std::future::pending::<Result<Sample, LoadError>>()
+                std::future::pending::<Result<Vec<Sample>, LoadError>>()
             },
         ));
 
