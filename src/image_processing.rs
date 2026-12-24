@@ -85,8 +85,24 @@ impl ImageEncoding {
     }
 }
 
+/// Expand each image into multi-scale tiles (`#full`, intermediate power-of-two
+/// scales, and native `img_size` tiles). Note that client `limit` counts emitted
+/// tiles rather than source items.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PyramidalRescaleConfig {
+    pub img_size: u32,
+
+    #[serde(default = "default_multicrop_min_tile_std")]
+    pub multicrop_min_tile_std: f32,
+}
+
+fn default_multicrop_min_tile_std() -> f32 {
+    -1.0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ImageTransformConfig {
+    #[serde(default)]
     pub crop_and_resize: bool,
 
     #[serde(default)]
@@ -112,6 +128,9 @@ pub struct ImageTransformConfig {
 
     #[serde(default = "default_jpeg_quality")]
     pub jpeg_quality: u8, // 0-100, default 92
+
+    #[serde(default)]
+    pub pyramidal_rescale: Option<PyramidalRescaleConfig>,
 }
 
 fn default_jpeg_quality() -> u8 {
@@ -435,10 +454,6 @@ pub(crate) async fn image_to_payload_with_alpha(
 ) -> Result<ImagePayload, image::ImageError> {
     let original_height = image.height() as usize;
     let original_width = image.width() as usize;
-    let mut channels = image.color().channel_count() as i8;
-    let mut bit_depth =
-        (image.color().bits_per_pixel() / image.color().channel_count() as u16) as usize;
-
     // Optionally transform the additional image in the same way the main image was
     if let Some(img_tfm) = img_tfm {
         let aspect_ratio_input = if aspect_ratio.is_empty() {
@@ -450,6 +465,19 @@ pub(crate) async fn image_to_payload_with_alpha(
             .crop_and_resize_with_alpha(&image, aspect_ratio_input, use_alpha)
             .await;
     }
+
+    finish_image_payload(image, encoding, original_width, original_height)
+}
+
+pub(crate) fn finish_image_payload(
+    mut image: image::DynamicImage,
+    encoding: ImageEncoding,
+    original_width: usize,
+    original_height: usize,
+) -> image::ImageResult<ImagePayload> {
+    let mut channels = image.color().channel_count() as i8;
+    let mut bit_depth =
+        (image.color().bits_per_pixel() / image.color().channel_count() as u16) as usize;
 
     let height = image.height() as usize;
     let width = image.width() as usize;
@@ -541,6 +569,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
 
         let transform = config.get_ar_aware_transform();
@@ -683,6 +712,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = Some(config.get_ar_aware_transform());
 
@@ -765,6 +795,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
 
         let transform = config.get_ar_aware_transform();
@@ -794,6 +825,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = config.get_ar_aware_transform();
 
@@ -814,6 +846,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = config.get_ar_aware_transform();
 
@@ -874,6 +907,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = config.get_ar_aware_transform();
 

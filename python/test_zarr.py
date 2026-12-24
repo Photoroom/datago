@@ -414,3 +414,126 @@ def test_collection_fails_when_all_stores_incompatible(tmp_path, whole_array):
     )
     with pytest.raises(RuntimeError, match="no readable Zarr stores found"):
         reader.get_sample(timeout=10)
+
+
+def test_zarr_pyramidal_rescale_and_tile_std_gate(tmp_path):
+    store = tmp_path / "fov.ome.zarr"
+    arr = zarr.create_array(
+        store=str(store),
+        name="0",
+        shape=(4, 64, 64),
+        chunks=(4, 64, 64),
+        dtype="uint16",
+    )
+    data = np.zeros((4, 64, 64), dtype=np.uint16)
+    # High-contrast checkerboard in top-left 16x16 tile only.
+    yy, xx = np.indices((16, 16))
+    data[0, :16, :16] = np.where((xx + yy) % 2 == 0, 60000, 0)
+    arr[:] = data
+
+    # Default multicrop_min_tile_std (-1.0) emits 1 full + 4 mid (32->16) + 16 native (16) = 21.
+    cfg = {
+        "source_type": "zarr",
+        "source_config": {"store": str(store), "array": "0", "image_layout": "chw"},
+        "image_config": {"pyramidal_rescale": {"img_size": 16}},
+        "image_format": "numpy",
+        "samples_buffer_size": 32,
+        "limit": 100,
+    }
+    reader = DatagoClient(json.dumps(cfg))
+    samples = []
+    while (sample := reader.get_sample_auto_convert(timeout=10)) is not None:
+        samples.append(sample)
+    assert len(samples) == 21
+    assert samples[0]["id"].endswith("#full")
+    for s in samples:
+        assert s["image"].shape == (16, 16, 4)
+        assert s["image"].dtype == np.uint16
+
+    # With multicrop_min_tile_std=0.05, barren tiles are dropped (full + 1 mid + 1 native = 3).
+    gated = client(
+        store,
+        "0",
+        image_layout="chw",
+        image_format="numpy",
+        image_config={
+            "pyramidal_rescale": {"img_size": 16, "multicrop_min_tile_std": 0.05}
+        },
+    )
+    gated_ids = []
+    while (sample := gated.get_sample_auto_convert(timeout=10)) is not None:
+        gated_ids.append(sample["id"].split("#", 1)[1])
+    assert gated_ids == ["full", "s32_r0_c0", "s16_r0_c0"]
+
+    # Invalid configs are rejected.
+    bad_zero = DatagoClient(
+        json.dumps(
+            {
+                **cfg,
+                "image_config": {"pyramidal_rescale": {"img_size": 0}},
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="img_size"):
+        bad_zero.start()
+
+    bad_both = DatagoClient(
+        json.dumps(
+            {
+                **cfg,
+                "image_config": {
+                    "crop_and_resize": True,
+                    "default_image_size": 16,
+                    "downsampling_ratio": 1,
+                    "min_aspect_ratio": 1.0,
+                    "max_aspect_ratio": 1.0,
+                    "pyramidal_rescale": {"img_size": 16},
+                },
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        bad_both.start()
+
+
+def test_pyramid_limits_layout_and_small_frames(tmp_path):
+    pixels = np.arange(11 * 15, dtype="uint8").reshape(11, 15)
+    zarr.create_array(store=str(tmp_path), data=pixels)
+    cfg = {
+        "source_type": "zarr",
+        "source_config": {"store": str(tmp_path), "array": "/", "image_layout": "hwc"},
+        "image_config": {"pyramidal_rescale": {"img_size": 4}},
+        "image_format": "numpy",
+        "limit": 2,
+        "samples_buffer_size": 1,
+    }
+    reader = DatagoClient(json.dumps(cfg))
+    assert reader.get_sample(timeout=10).id.endswith("#full")
+    tile = reader.get_sample_auto_convert(timeout=10)
+    assert tile["id"].endswith("#s4_r0_c0")
+    np.testing.assert_array_equal(tile["image"], pixels[1:5, 1:5])
+    assert reader.get_sample(timeout=10) is None
+    with pytest.raises(ValueError, match="requires a Zarr source"):
+        DatagoClient(json.dumps({**cfg, "source_type": "file"})).start()
+    large = {"pyramidal_rescale": {"img_size": 12}}
+    with pytest.raises(ValueError, match="cannot fit"):
+        client(tmp_path, "/", image_layout="hwc", image_config=large).start()
+    with pytest.raises(ValueError, match="requires image_layout"):
+        client(tmp_path, "/", image_config=large).start()
+
+
+def test_pyramid_float_gate_checks_periodic_pixels_and_invalid_values(tmp_path):
+    frame = np.zeros((128, 128, 3), dtype="float32")
+    frame[::2, :, 1] = 1
+    arr = zarr.create_array(store=str(tmp_path), data=frame)
+    cfg = {"pyramidal_rescale": {"img_size": 128, "multicrop_min_tile_std": 0.4}}
+
+    def read():
+        return client(
+            tmp_path, "/", image_config=cfg, image_layout="hwc", image_format="numpy"
+        ).get_sample_auto_convert(timeout=10)
+
+    np.testing.assert_array_equal(read()["image"], frame)
+    arr[1, 1, 0] = np.nan
+    with pytest.raises(RuntimeError, match="finite"):
+        read()

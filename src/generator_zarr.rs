@@ -3,7 +3,7 @@ mod pixels;
 
 use self::pixels::{ImageLayout, ImageSpec};
 use crate::disk_cache::{CachedSourceConfig, DiskCache};
-use crate::image_processing::{ARAwareTransform, ImageEncoding};
+use crate::image_processing::{ARAwareTransform, ImageEncoding, PyramidalRescaleConfig};
 use crate::source::{check_partition, default_world_size, CachedSourceContext, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use futures::{stream, StreamExt};
@@ -125,6 +125,7 @@ pub(crate) enum Item {
 struct StoreReader {
     image_layout: Option<ImageLayout>,
     transform: Arc<Option<ARAwareTransform>>,
+    pyramidal_rescale: Option<PyramidalRescaleConfig>,
     encoding: ImageEncoding,
     path: String,
     whole_array: bool,
@@ -179,7 +180,7 @@ fn shared_chunk_cache(
     })
 }
 
-impl Source<CachedSourceContext<'_>> for ZarrSource {
+impl<'a> Source<CachedSourceContext<'a>> for ZarrSource {
     const NAME: &'static str = "zarr";
     type Config = CachedSourceConfig<Config>;
     type Item = Item;
@@ -187,6 +188,10 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
     fn new(options: Self::Config, context: &CachedSourceContext<'_>) -> Result<Self, String> {
         let config = &options.source;
         check_partition(config.rank, config.world_size)?;
+        let pyramidal_rescale = context.settings.pyramidal_rescale;
+        if pyramidal_rescale.is_some() && config.image_layout.is_none() {
+            return Err("pyramidal_rescale requires image_layout (chw or hwc)".into());
+        }
         let mut s3 = S3Pool::new(context.settings.max_connections.max(1));
         let remote_store = config.store.starts_with("s3://");
         let is_manifest = config.store.ends_with(".txt")
@@ -204,6 +209,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
         let reader = Arc::new(StoreReader {
             image_layout: config.image_layout,
             transform: transform.clone(),
+            pyramidal_rescale,
             encoding,
             path: format!("/{}", config.array.trim_matches('/')),
             whole_array: config.whole_array,
@@ -317,6 +323,21 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
     }
 
     async fn load(&self, item: Item) -> Result<Sample, LoadError> {
+        self.load_many(item, 1)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(LoadError::Skip)
+    }
+
+    async fn load_many(
+        &self,
+        item: Item,
+        limit: usize,
+    ) -> Result<
+        impl IntoIterator<Item = Sample, IntoIter: Send> + Send + 'static + use<'a>,
+        LoadError,
+    > {
         let reader = self.reader.clone();
         let collection = self.collection.clone();
         let root = self.config.store.clone();
@@ -333,20 +354,7 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             .await
             .map_err(|e| LoadError::Fatal(format!("Zarr load failed: {e}")))??,
         };
-        let (array, image) = match data {
-            SampleData::Array(array) => (Some(array), ImagePayload::default()),
-            SampleData::Image(spec, bytes) => {
-                let payload = spec
-                    .to_payload(bytes, &self.reader.transform, self.reader.encoding)
-                    .await
-                    .map_err(|e| {
-                        log::warn!("skipping Zarr image {id}: {e}");
-                        LoadError::Skip
-                    })?;
-                (None, payload)
-            }
-        };
-        Ok(Sample {
+        let make_sample = |id: String, array: Option<ArrayPayload>, image: ImagePayload| Sample {
             id,
             source: Self::NAME.into(),
             array,
@@ -358,7 +366,40 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
             coca_embedding: vec![],
             duplicate_state: 0,
             latents: Default::default(),
-        })
+        };
+        match data {
+            SampleData::Array(array) => {
+                Ok(vec![make_sample(id, Some(array), ImagePayload::default())])
+            }
+            SampleData::Image(spec, bytes) => {
+                if let Some(pyramid) = self.reader.pyramidal_rescale {
+                    let payloads = spec
+                        .to_pyramidal_payloads(
+                            bytes,
+                            pyramid,
+                            self.reader.encoding,
+                            id.clone(),
+                            limit,
+                        )
+                        .await
+                        .map_err(|e| {
+                            LoadError::Fatal(format!("cannot build pyramid for {id}: {e}"))
+                        })?;
+                    return Ok(payloads
+                        .into_iter()
+                        .map(|(tile_id, payload)| make_sample(tile_id, None, payload))
+                        .collect());
+                }
+                let payload = spec
+                    .to_payload(bytes, &self.reader.transform, self.reader.encoding)
+                    .await
+                    .map_err(|e| {
+                        log::warn!("skipping Zarr image {id}: {e}");
+                        LoadError::Skip
+                    })?;
+                Ok(vec![make_sample(id, None, payload)])
+            }
+        }
     }
 }
 
@@ -396,6 +437,19 @@ enum OpenError {
 type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
 impl StoreReader {
+    fn image_spec(
+        &self,
+        layout: ImageLayout,
+        shape: &[u64],
+        dtype: &str,
+    ) -> Result<ImageSpec, String> {
+        let spec = ImageSpec::new(layout, shape, dtype, self.encoding)?;
+        if let Some(pyramid) = self.pyramidal_rescale {
+            spec.check_tile_size(pyramid.img_size)?;
+        }
+        Ok(spec)
+    }
+
     async fn load_async_whole(
         &self,
         spec: &StoreSpec,
@@ -429,7 +483,7 @@ impl StoreReader {
         let shape = array.shape().to_vec();
         let image = self
             .image_layout
-            .map(|layout| ImageSpec::new(layout, &shape, dtype.as_ref(), self.encoding))
+            .map(|layout| self.image_spec(layout, &shape, &dtype))
             .transpose()
             .map_err(|e| {
                 log::warn!("skipping Zarr store {}: {e}", spec.location);
@@ -564,7 +618,7 @@ impl StoreReader {
         };
         let image = self
             .image_layout
-            .map(|layout| ImageSpec::new(layout, shape, dtype.as_ref(), self.encoding))
+            .map(|layout| self.image_spec(layout, shape, &dtype))
             .transpose()
             .map_err(OpenError::Invalid)?;
         let array = Arc::new(array);
@@ -1123,6 +1177,7 @@ mod tests {
             &CachedSourceContext {
                 settings: &crate::source::SourceContext {
                     image_transform: Arc::new(None),
+                    pyramidal_rescale: None,
                     encoding: Default::default(),
                     max_connections: 1,
                     pass: 0,

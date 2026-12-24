@@ -619,6 +619,7 @@ mod tests {
         let context = CachedSourceContext {
             settings: &crate::source::SourceContext {
                 image_transform: Arc::new(None),
+                pyramidal_rescale: None,
                 encoding: ImageEncoding::default(),
                 max_connections: 16,
                 pass: 0,

@@ -528,6 +528,29 @@ Files, DB and WebDataset resize with premultiplied alpha. Zarr resizes each
 channel independently, including when encoding to PNG. Explicit RGB8 conversion
 still composites grayscale-with-alpha and RGBA onto gray **after** resizing.
 
+#### Multi-scale Zarr tiles
+
+Set `source_config.image_layout` to `"chw"` or `"hwc"` and use
+`"image_config": {"pyramidal_rescale": {"img_size": 512, "multicrop_min_tile_std": 0.025}}`.
+This replaces `crop_and_resize`. Both frame dimensions must be at least
+`img_size`. A 2048 × 2048 frame produces up to 21 samples, each 512 × 512.
+
+- `#full` is the resized center square, emitted whenever either side exceeds
+  the target. It bypasses the contrast filter.
+- `#s1024_r0_c0` through `#s1024_r1_c1` are resized crops.
+- `#s512_r0_c0` through `#s512_r3_c3` are native crops.
+
+Each scale uses a centered, non-overlapping grid of complete squares. The
+first column starts at `(width % tile_size) // 2` and rows follow the same rule.
+A positive threshold keeps tiles whose largest per-channel population standard
+deviation reaches the threshold. Omit it to keep all tiles. Integer values
+are scaled by 255 or 65535, including 12-bit data stored in `uint16`.
+Float32 RGB and RGBA frames must contain finite values in [0, 1].
+
+`limit` counts emitted tiles. Tiles from one frame arrive together, coarse
+to fine. Shuffle downstream before batching if you need mixed frames.
+`random_sampling` shuffles inputs only.
+
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
