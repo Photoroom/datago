@@ -352,7 +352,7 @@ def test_pil_16bit_grayscale_uses_i16(tmp_path):
     sample = client.get_sample()
     assert sample is not None
     pil = sample.image.to_pil_image()
-    assert pil.mode == "I;16"
+    assert pil.mode == ("I;16" if sys.byteorder == "little" else "I;16B")
     np.testing.assert_array_equal(np.asarray(pil), pixels)
     client.stop()
 
@@ -361,17 +361,22 @@ def test_pil_16bit_grayscale_uses_i16(tmp_path):
 def test_pil_owns_writable_storage_without_mutating_shared_pixels(tmp_path, mode):
     # PNG cannot store F; use a grayscale payload and explicitly set its layout.
     image = Image.new("I;16" if mode == "F" else mode, (4, 3))
+    bands = len(image.getbands())
+    image.putpixel((1, 2), tuple(range(1, bands + 1)) if bands > 1 else 17)
     client = client_for(tmp_path, image)
     try:
         payload = client.get_sample().image.get_payload()
         if mode == "F":
-            payload.data = np.zeros((3, 4), dtype=np.float32).tobytes()
+            payload.data = np.linspace(-1, 1, 12, dtype=np.float32).tobytes()
             payload.bit_depth = 32
         shared = payload.to_numpy_array()
         expected = shared.copy()
         pil = payload.to_pil_image()
-        assert pil.mode == mode
+        assert pil.mode == (
+            "I;16B" if mode == "I;16" and sys.byteorder == "big" else mode
+        )
         assert not pil.readonly
+        np.testing.assert_array_equal(np.asarray(pil), expected)
         pil.putpixel(
             (0, 0), (100,) * len(pil.getbands()) if len(pil.getbands()) > 1 else 100
         )

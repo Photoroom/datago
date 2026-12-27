@@ -70,17 +70,23 @@ impl ImagePayload {
             self.decode(py)?.to_pil_image(py)
         } else {
             let layout = self.raw_layout()?;
-            layout.pil_mode()?;
-            let array = numpy_from_buffer(py, self.data.clone(), layout)?;
+            let mode = layout.pil_mode()?;
+            let owner = Bound::new(
+                py,
+                SharedImageBuffer {
+                    data: self.data.clone(),
+                },
+            )?;
             let pil = py.import("PIL.Image")?;
-            let image = pil.call_method1("fromarray", (array,))?;
-            // Pillow shares some modes (including I;16). Copy only when needed
-            // to return writable PIL-owned storage, independent of Rust pixels.
-            if image.getattr("readonly")?.is_truthy()? {
-                Ok(image.call_method1("copy", ())?.into())
-            } else {
-                Ok(image.into())
+            let size = (layout.width, layout.height);
+            // The raw I;16 decoder is slow. Map the buffer and copy once
+            // so the returned image is writable and independent of Rust.
+            if let SampleType::U16 = layout.sample_type {
+                let view =
+                    pil.call_method1("frombuffer", (mode, size, owner, "raw", mode, 0, 1))?;
+                return Ok(view.call_method0("copy")?.into());
             }
+            Ok(pil.call_method1("frombytes", (mode, size, owner))?.into())
         }
     }
 
@@ -258,6 +264,7 @@ impl PixelLayout {
     fn pil_mode(self) -> PyResult<&'static str> {
         Ok(match (self.channels, self.sample_type) {
             (1, SampleType::U8) => "L",
+            (1, SampleType::U16) if cfg!(target_endian = "big") => "I;16B",
             (1, SampleType::U16) => "I;16",
             (1, SampleType::F32) => "F",
             (2, SampleType::U8) => "LA",
