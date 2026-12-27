@@ -103,7 +103,15 @@ impl Shared {
                     Err(e) => return Err(e),
                 };
                 match file.try_lock() {
-                    Ok(()) => fs::remove_file(entry.path())?,
+                    Ok(()) => {
+                        // A cancelled NamedTempFile may unlink itself between
+                        // opening the file and acquiring its lock.
+                        if let Err(e) = fs::remove_file(entry.path()) {
+                            if e.kind() != io::ErrorKind::NotFound {
+                                return Err(e);
+                            }
+                        }
+                    }
                     Err(fs::TryLockError::WouldBlock) => {
                         active += file.metadata()?.len().saturating_sub(HEADER)
                     }
@@ -133,7 +141,7 @@ impl Shared {
         Ok(used)
     }
 
-    fn reserve(&self, lock: &mut File, extra: u64) -> io::Result<bool> {
+    fn reserve(&self, lock: &mut File, extra: u64, evict: bool) -> io::Result<bool> {
         let mut bytes = [0; 8];
         lock.read_exact(&mut bytes)?;
         let mut used = u64::from_le_bytes(bytes);
@@ -141,7 +149,9 @@ impl Shared {
             return Ok(false);
         };
         if used > target {
-            used = self.scan(target)?;
+            // Only evict for a known object size. A stream growing chunk by
+            // chunk could flush the entire cache and still be too big to save.
+            used = self.scan(if evict { target } else { self.budget })?;
             if used > target {
                 return Ok(false);
             }
@@ -157,7 +167,7 @@ impl Shared {
         if reserved > (i64::MAX as u64) - HEADER {
             return Ok(None);
         }
-        if !self.reserve(&mut lock, reserved)? {
+        if !self.reserve(&mut lock, reserved, true)? {
             return Ok(None);
         }
         let mut file = tempfile::Builder::new()
@@ -217,7 +227,7 @@ impl Stage {
         }
         if size > self.reserved {
             let mut lock = self.cache.lock()?;
-            if !self.cache.reserve(&mut lock, size - self.reserved)? {
+            if !self.cache.reserve(&mut lock, size - self.reserved, false)? {
                 return Ok(false);
             }
             self.file.as_file().set_len(HEADER + size)?;
@@ -302,6 +312,26 @@ mod tests {
             .unwrap()
             .reader("c")
             .is_none());
+    }
+
+    #[test]
+    fn unknown_length_download_cannot_evict_completed_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Shared::open(root.path(), "store", "version", 5).unwrap();
+        let mut first = cache.stage(3).unwrap().unwrap();
+        assert!(first.append(b"abc").unwrap());
+        first.publish("cached").unwrap();
+
+        // A stream without Content-Length may eventually exceed the whole budget.
+        let mut stream = cache.stage(0).unwrap().unwrap();
+        assert!(stream.append(b"12").unwrap());
+        assert!(!stream.append(b"34").unwrap());
+        assert!(cache.reader("cached").is_some());
+        drop(stream);
+
+        // Cancelled reservations are reclaimed even for the next unbounded stream.
+        let mut next = cache.stage(0).unwrap().unwrap();
+        assert!(next.append(b"12").unwrap());
     }
 
     #[test]

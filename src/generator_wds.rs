@@ -111,7 +111,12 @@ async fn pull_tarballs(
             )
             .await;
             if result.is_err() {
-                cache.remove_file(url);
+                // Removing a corrupt shared entry can wait for the directory lock.
+                let cache = cache.clone();
+                let key = url.to_owned();
+                if let Err(e) = tokio::task::spawn_blocking(move || cache.remove_file(&key)).await {
+                    log::warn!("cache removal task failed: {e}");
+                }
             }
             return result.map(|_| ());
         }

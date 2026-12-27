@@ -206,7 +206,9 @@ bearer-token changes also start a fresh scope.
 The budget covers payload bytes across namespaces in `.datago-v1`, including
 in-progress reservations. Allow extra space for filesystem overhead, headers
 and evicted files still held open by readers. Writers reclaim older entries
-under pressure. Opening the shared cache scans this directory and cleans up
+under pressure for objects of known size. A shard without a content length
+uses only free space and continues streaming if it outgrows the cache.
+Opening the shared cache scans this directory and cleans up
 abandoned downloads. Concurrent misses can download the same object twice,
 but readers only see complete, atomically published files.
 
