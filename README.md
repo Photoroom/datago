@@ -193,8 +193,10 @@ including on abrupt worker exit.
 
 For a fixed snapshot, add `"cache_namespace": "images-v12"` alongside
 `cache_dir` and `cache_max_bytes` in each rank's `source_config`. Use a
-private, trusted local directory with advisory locking and atomic rename.
-All ranks should use the same byte budget. Shared entries survive client exit.
+private, trusted directory on **node-local disk** with advisory locking and
+atomic rename. Give each node its own cache. NFS and other network filesystems
+are unsupported. Set the same byte budget on all ranks sharing a directory.
+Shared entries survive client exit.
 
 **Rotate the namespace when data, endpoints or access rights change.** A
 cache hit reads the local payload without a remote version or permission
@@ -208,9 +210,11 @@ in-progress reservations. Allow extra space for filesystem overhead, headers
 and evicted files still held open by readers. Writers reclaim older entries
 under pressure for objects of known size. A shard without a content length
 uses only free space and continues streaming if it outgrows the cache.
-Opening the shared cache scans this directory and cleans up
-abandoned downloads. Concurrent misses can download the same object twice,
-but readers only see complete, atomically published files.
+The first rank to open an idle cache scans the directory and reclaims
+abandoned downloads. Other ranks reuse the count. Under pressure, writers
+scan all entries again and normally free an extra 5% to reduce scan frequency.
+Scans serialize writers and can take time with many small chunks. Concurrent
+misses can download the same object twice, but readers only see complete files.
 
 Start the client inside the worker when using multiprocessing. A client already used
 in the parent raises an error if read or restarted after `fork`. Use `spawn` to give

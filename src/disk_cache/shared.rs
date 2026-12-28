@@ -18,6 +18,8 @@ pub(super) struct Shared {
     dir: PathBuf,
     scope: [u8; 32],
     budget: u64,
+    // A shared lock for the lifetime of every rank using this directory.
+    session: File,
 }
 
 impl Shared {
@@ -51,13 +53,25 @@ impl Shared {
             }
         }
         let cache = Arc::new(Self {
+            session: Self::lock_file(&dir.join("session"))?,
             dir,
             scope: sha256(&serde_json::to_vec(&(namespace, store))?),
             budget: budget as u64,
         });
         let mut lock = cache.lock()?;
-        let used = cache.scan(cache.budget)?;
-        lock.write_all(&used.to_le_bytes())?;
+        // The usage lock serializes opens, including the switch to a shared
+        // lock. Only the first live rank needs to recover abandoned downloads.
+        // Later crashes are also recovered on the next pressure scan.
+        match cache.session.try_lock() {
+            Ok(()) => {
+                cache.session.unlock()?;
+                let used = cache.scan(cache.budget)?;
+                lock.write_all(&used.to_le_bytes())?;
+            }
+            Err(fs::TryLockError::WouldBlock) => (),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        cache.session.lock_shared()?;
         Ok(cache)
     }
 
@@ -72,13 +86,17 @@ impl Shared {
         self.dir.join(name)
     }
 
-    fn lock(&self) -> io::Result<File> {
-        let file = File::options()
+    fn lock_file(path: &Path) -> io::Result<File> {
+        File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.dir.join("usage"))?;
+            .open(path)
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        let file = Self::lock_file(&self.dir.join("usage"))?;
         file.lock()?;
         Ok(file)
     }
@@ -335,6 +353,27 @@ mod tests {
     }
 
     #[test]
+    fn joining_rank_reuses_the_counter_until_pressure_or_last_close() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || Shared::open(root.path(), "store", "version", 10).unwrap();
+        let first = open();
+        // A cancelled reservation leaves a conservative count until a scan.
+        drop(first.stage(10).unwrap().unwrap());
+        let usage = || {
+            let bytes = fs::read(root.path().join(".datago-v1/usage")).unwrap();
+            u64::from_le_bytes(bytes.try_into().unwrap())
+        };
+        let second = open();
+        assert_eq!(usage(), 10);
+        drop(second.stage(3).unwrap().unwrap());
+        assert_eq!(usage(), 3);
+        drop(first);
+        drop(second);
+        let _restarted = open();
+        assert_eq!(usage(), 0);
+    }
+
+    #[test]
     fn startup_recovers_after_abrupt_worker_exit() {
         const CHILD: &str = "DATAGO_TEST_CACHE_CHILD_DIR";
         if let Some(dir) = std::env::var_os(CHILD) {
@@ -354,9 +393,17 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let dir = root.path().join(".datago-v1");
-        assert_eq!(dir.read_dir().unwrap().count(), 2);
+        let has_staging_file = || {
+            dir.read_dir().unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp-")
+            })
+        };
+        assert!(has_staging_file());
         let cache = Shared::open(root.path(), "store", "version", 10).unwrap();
-        assert_eq!(dir.read_dir().unwrap().count(), 1);
+        assert!(!has_staging_file());
         assert!(cache.stage(10).unwrap().is_some());
     }
 }
