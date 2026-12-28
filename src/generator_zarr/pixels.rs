@@ -68,31 +68,27 @@ impl ImageSpec {
         Ok(spec)
     }
 
-    pub(super) async fn to_payload(
+    pub(super) fn to_payload(
         self,
         bytes: Vec<u8>,
         transform: &Option<ARAwareTransform>,
         encoding: ImageEncoding,
     ) -> ImageResult<ImagePayload> {
-        if let Some(result) = self.try_raw_payload(&bytes, transform.as_ref(), encoding) {
+        if let Some(result) = self.try_resize(&bytes, transform.as_ref(), encoding) {
             return result;
         }
         let image = self.decode(&bytes)?;
         // Zarr channels are independent planes, not alpha-premultiplied RGBA.
-        image_to_payload_with_alpha(image, transform, &String::new(), encoding, false).await
+        image_to_payload_with_alpha(image, transform, &String::new(), encoding, false)
     }
 
-    // Resize raw U8/U16 buffers directly into ImagePayload without an intermediate
-    // DynamicImage allocation or full-resolution CHW->HWC transpose.
-    fn try_raw_payload(
+    // Resize directly from U8/U16 pixels, before any full-resolution CHW transpose.
+    fn try_resize(
         self,
         bytes: &[u8],
         transform: Option<&ARAwareTransform>,
         encoding: ImageEncoding,
     ) -> Option<ImageResult<ImagePayload>> {
-        if encoding.encode_images || encoding.img_to_rgb8 {
-            return None;
-        }
         let (pixel_type, plane_pixel_type) = match self.color {
             ColorType::L8 => (fr::PixelType::U8, fr::PixelType::U8),
             ColorType::La8 => (fr::PixelType::U8x2, fr::PixelType::U8),
@@ -120,8 +116,17 @@ impl ImageSpec {
             return None;
         }
 
+        // Conversion and encoding need a DynamicImage. Only take that extra
+        // copy when we can avoid transposing a larger planar input.
+        if (encoding.encode_images || encoding.img_to_rgb8)
+            && (self.layout != ImageLayout::Chw
+                || self.color.channel_count() == 1
+                || u64::from(dst_w) * u64::from(dst_h)
+                    >= u64::from(self.width) * u64::from(self.height))
+        {
+            return None;
+        }
         let channels = usize::from(self.color.channel_count());
-        let bit_depth = usize::from(self.color.bits_per_pixel()) / channels;
         // Zarr channels are independent planes, not alpha-premultiplied RGBA.
         let options = center_crop_resize_options().use_alpha(false);
         let mut resizer = fr::Resizer::new();
@@ -160,16 +165,41 @@ impl ImageSpec {
             out
         };
 
-        Some(Ok(ImagePayload {
+        Some(self.finish_resize(data, dst_w, dst_h, encoding))
+    }
+
+    fn finish_resize(
+        self,
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        encoding: ImageEncoding,
+    ) -> ImageResult<ImagePayload> {
+        if encoding.encode_images || encoding.img_to_rgb8 {
+            let resized = Self {
+                width,
+                height,
+                layout: ImageLayout::Hwc,
+                ..self
+            };
+            return crate::image_processing::finish_image_payload(
+                resized.decode(&data)?,
+                encoding,
+                self.width as usize,
+                self.height as usize,
+            );
+        }
+        let channels = usize::from(self.color.channel_count());
+        Ok(ImagePayload {
             data: Arc::new(data),
             original_height: self.height as usize,
             original_width: self.width as usize,
-            height: dst_h as usize,
-            width: dst_w as usize,
+            height: height as usize,
+            width: width as usize,
             channels: channels as i8,
-            bit_depth,
+            bit_depth: usize::from(self.color.bits_per_pixel()) / channels,
             is_encoded: false,
-        }))
+        })
     }
 
     pub(super) fn decode(self, bytes: &[u8]) -> ImageResult<DynamicImage> {
@@ -256,8 +286,8 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn planar_chw_u16_fast_path_matches_dynamic_image_resize() {
+    #[test]
+    fn planar_chw_u16_fast_path_matches_dynamic_image_resize() {
         let (c, h, w) = (3usize, 48usize, 64usize);
         let mut bytes = Vec::with_capacity(c * h * w * 2);
         for ch in 0..c {
@@ -278,28 +308,30 @@ mod tests {
         .unwrap();
         let tfm = square_transform(24);
 
-        let fast = spec.to_payload(bytes.clone(), &tfm, enc).await.unwrap();
-        let reference = image_to_payload_with_alpha(
-            spec.decode(&bytes).unwrap(),
-            &tfm,
-            &String::new(),
-            enc,
-            false,
-        )
-        .await
-        .unwrap();
+        for img_to_rgb8 in [false, true] {
+            let enc = ImageEncoding { img_to_rgb8, ..enc };
+            let fast = spec.try_resize(&bytes, tfm.as_ref(), enc).unwrap().unwrap();
+            let reference = image_to_payload_with_alpha(
+                spec.decode(&bytes).unwrap(),
+                &tfm,
+                &String::new(),
+                enc,
+                false,
+            )
+            .unwrap();
 
-        assert_eq!(fast.width, reference.width);
-        assert_eq!(fast.height, reference.height);
-        assert_eq!(fast.original_width, reference.original_width);
-        assert_eq!(fast.original_height, reference.original_height);
-        assert_eq!(fast.channels, reference.channels);
-        assert_eq!(fast.bit_depth, reference.bit_depth);
-        assert_eq!(fast.data.as_slice(), reference.data.as_slice());
+            assert_eq!(fast.width, reference.width);
+            assert_eq!(fast.height, reference.height);
+            assert_eq!(fast.original_width, reference.original_width);
+            assert_eq!(fast.original_height, reference.original_height);
+            assert_eq!(fast.channels, reference.channels);
+            assert_eq!(fast.bit_depth, reference.bit_depth);
+            assert_eq!(fast.data.as_slice(), reference.data.as_slice());
+        }
     }
 
-    #[tokio::test]
-    async fn planar_chw_and_hwc_4ch_u16_resize_independently_of_channel_3() {
+    #[test]
+    fn planar_chw_and_hwc_4ch_u16_resize_independently_of_channel_3() {
         let (c, h, w) = (4usize, 48usize, 64usize);
         let mut chw = Vec::with_capacity(c * h * w * 2);
         let mut hwc = vec![0u8; c * h * w * 2];
@@ -336,8 +368,8 @@ mod tests {
         )
         .unwrap();
 
-        let from_chw = chw_spec.to_payload(chw.clone(), &tfm, enc).await.unwrap();
-        let from_hwc = hwc_spec.to_payload(hwc, &tfm, enc).await.unwrap();
+        let from_chw = chw_spec.to_payload(chw.clone(), &tfm, enc).unwrap();
+        let from_hwc = hwc_spec.to_payload(hwc, &tfm, enc).unwrap();
 
         assert_eq!(from_chw.data.as_slice(), from_hwc.data.as_slice());
         let ch0_max = from_chw
@@ -357,7 +389,7 @@ mod tests {
             encode_format: EncodeFormat::Png,
             jpeg_quality: 92,
         };
-        let encoded = chw_spec.to_payload(chw, &tfm, png_enc).await.unwrap();
+        let encoded = chw_spec.to_payload(chw, &tfm, png_enc).unwrap();
         assert!(encoded.is_encoded);
         let decoded_png = image::load_from_memory(&encoded.data).unwrap();
         assert_eq!(decoded_png.as_bytes(), from_chw.data.as_slice());
