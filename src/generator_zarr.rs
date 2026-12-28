@@ -336,13 +336,17 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
         let (array, image) = match data {
             SampleData::Array(array) => (Some(array), ImagePayload::default()),
             SampleData::Image(spec, bytes) => {
-                let payload = spec
-                    .to_payload(bytes, &self.reader.transform, self.reader.encoding)
-                    .await
-                    .map_err(|e| {
-                        log::warn!("skipping Zarr image {id}: {e}");
-                        LoadError::Skip
-                    })?;
+                let transform = self.reader.transform.clone();
+                let encoding = self.reader.encoding;
+                let payload = tokio::task::spawn_blocking(move || {
+                    spec.to_payload(bytes, &transform, encoding)
+                })
+                .await
+                .map_err(|e| LoadError::Fatal(format!("Zarr image task failed for {id}: {e}")))?
+                .map_err(|e| {
+                    log::warn!("skipping Zarr image {id}: {e}");
+                    LoadError::Skip
+                })?;
                 (None, payload)
             }
         };

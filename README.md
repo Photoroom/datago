@@ -235,6 +235,13 @@ The existing Rust `get_sample()` remains a compatibility wrapper: it logs failur
 and returns `None`. Use `try_get_sample()` when failure must be distinguished from
 normal exhaustion. Python propagates failures through its existing read methods.
 
+### Unreleased
+
+- `crop_and_resize` now uses one centered Lanczos3 pass for 8- and 16-bit
+  images. Crop rounding can change training pixels across all sources.
+  Files, DB and WebDataset now premultiply alpha for 16-bit images as they
+  already did for 8-bit images. Zarr resizes channels independently.
+
 ### Release notes: 2026.12.3
 
 - **Breaking change:** unknown keys inside `source_config` are now rejected at

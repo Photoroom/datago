@@ -361,10 +361,9 @@ impl ARAwareTransform {
         aspect_ratio_input: Option<&String>,
     ) -> image::DynamicImage {
         self.crop_and_resize_with_alpha(image, aspect_ratio_input, true)
-            .await
     }
 
-    pub(crate) async fn crop_and_resize_with_alpha(
+    fn crop_and_resize_with_alpha(
         &self,
         image: &image::DynamicImage,
         aspect_ratio_input: Option<&String>,
@@ -423,10 +422,10 @@ pub async fn image_to_payload(
     aspect_ratio: &String,
     encoding: ImageEncoding,
 ) -> Result<ImagePayload, image::ImageError> {
-    image_to_payload_with_alpha(image, img_tfm, aspect_ratio, encoding, true).await
+    image_to_payload_with_alpha(image, img_tfm, aspect_ratio, encoding, true)
 }
 
-pub(crate) async fn image_to_payload_with_alpha(
+pub(crate) fn image_to_payload_with_alpha(
     mut image: image::DynamicImage,
     img_tfm: &Option<ARAwareTransform>,
     aspect_ratio: &String,
@@ -435,10 +434,6 @@ pub(crate) async fn image_to_payload_with_alpha(
 ) -> Result<ImagePayload, image::ImageError> {
     let original_height = image.height() as usize;
     let original_width = image.width() as usize;
-    let mut channels = image.color().channel_count() as i8;
-    let mut bit_depth =
-        (image.color().bits_per_pixel() / image.color().channel_count() as u16) as usize;
-
     // Optionally transform the additional image in the same way the main image was
     if let Some(img_tfm) = img_tfm {
         let aspect_ratio_input = if aspect_ratio.is_empty() {
@@ -446,10 +441,21 @@ pub(crate) async fn image_to_payload_with_alpha(
         } else {
             Some(aspect_ratio)
         };
-        image = img_tfm
-            .crop_and_resize_with_alpha(&image, aspect_ratio_input, use_alpha)
-            .await;
+        image = img_tfm.crop_and_resize_with_alpha(&image, aspect_ratio_input, use_alpha);
     }
+
+    finish_image_payload(image, encoding, original_width, original_height)
+}
+
+pub(crate) fn finish_image_payload(
+    mut image: image::DynamicImage,
+    encoding: ImageEncoding,
+    original_width: usize,
+    original_height: usize,
+) -> image::ImageResult<ImagePayload> {
+    let mut channels = image.color().channel_count() as i8;
+    let mut bit_depth =
+        (image.color().bits_per_pixel() / image.color().channel_count() as u16) as usize;
 
     let height = image.height() as usize;
     let width = image.width() as usize;
