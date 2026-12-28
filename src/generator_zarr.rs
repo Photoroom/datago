@@ -395,7 +395,40 @@ enum OpenError {
 
 type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
+struct SampleSpec {
+    id: String,
+    dtype: String,
+    image: Option<ImageSpec>,
+}
+
 impl StoreReader {
+    fn sample_spec<S: ?Sized>(
+        &self,
+        array: &Array<S>,
+        store_id: Option<&str>,
+    ) -> Result<SampleSpec, String> {
+        if !self.whole_array && array.shape().is_empty() {
+            return Err("array needs a leading sample axis".into());
+        }
+        let dtype = validate_dtype(array.data_type().name())?;
+        let shape = if self.whole_array {
+            array.shape()
+        } else {
+            &array.shape()[1..]
+        };
+        let image = self
+            .image_layout
+            .map(|layout| ImageSpec::new(layout, shape, &dtype, self.encoding))
+            .transpose()?;
+        let id = match store_id {
+            Some(store) if self.path == "/" => store.into(),
+            Some(store) => format!("{store}{}", self.path),
+            None if self.whole_array => self.path.clone(),
+            None => self.path.trim_start_matches('/').into(),
+        };
+        Ok(SampleSpec { id, dtype, image })
+    }
+
     async fn load_async_whole(
         &self,
         spec: &StoreSpec,
@@ -422,25 +455,12 @@ impl StoreReader {
                 log::warn!("skipping Zarr store {}: {message}", spec.location);
                 collection.record_skip(message, root)
             })?;
-        let dtype = validate_dtype(array.data_type().name()).map_err(|e| {
-            log::warn!("skipping Zarr store {}: {e}", spec.location);
-            collection.record_skip(e, root)
-        })?;
-        let shape = array.shape().to_vec();
-        let image = self
-            .image_layout
-            .map(|layout| ImageSpec::new(layout, &shape, dtype.as_ref(), self.encoding))
-            .transpose()
-            .map_err(|e| {
+        let SampleSpec { id, dtype, image } =
+            self.sample_spec(&array, Some(&spec.id)).map_err(|e| {
                 log::warn!("skipping Zarr store {}: {e}", spec.location);
                 collection.record_skip(e, root)
             })?;
         collection.record_open();
-        let id = if self.path == "/" {
-            spec.id.clone()
-        } else {
-            format!("{}{}", spec.id, self.path)
-        };
         let subset = array.subset_all();
         let result = if subset.is_empty() {
             Ok(Vec::new())
@@ -461,7 +481,7 @@ impl StoreReader {
             Some(spec) => SampleData::Image(spec, bytes),
             None => SampleData::Array(ArrayPayload {
                 data: Arc::new(bytes),
-                shape,
+                shape: array.shape().to_vec(),
                 dtype,
             }),
         };
@@ -551,29 +571,10 @@ impl StoreReader {
                 OpenError::Invalid(message)
             }
         })?;
-        if !self.whole_array && array.shape().is_empty() {
-            return Err(OpenError::Invalid(
-                "array needs a leading sample axis".into(),
-            ));
-        }
-        let dtype = validate_dtype(array.data_type().name()).map_err(OpenError::Invalid)?;
-        let shape = if self.whole_array {
-            array.shape()
-        } else {
-            &array.shape()[1..]
-        };
-        let image = self
-            .image_layout
-            .map(|layout| ImageSpec::new(layout, shape, dtype.as_ref(), self.encoding))
-            .transpose()
+        let SampleSpec { id, dtype, image } = self
+            .sample_spec(&array, store_id)
             .map_err(OpenError::Invalid)?;
         let array = Arc::new(array);
-        let id = match store_id {
-            Some(store) if self.path == "/" => store.into(),
-            Some(store) => format!("{store}{}", self.path),
-            None if self.whole_array => self.path.clone(),
-            None => self.path.trim_start_matches('/').into(),
-        };
         Ok(Arc::new(OpenArray {
             image,
             id,

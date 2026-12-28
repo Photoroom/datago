@@ -243,6 +243,37 @@ async fn reads_s3_manifest_and_keeps_equal_store_names_in_different_buckets_dist
 }
 
 #[tokio::test]
+async fn whole_objects_use_one_get_without_head_or_range_in_both_collection_modes() {
+    let (_env, s3) = mock_s3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("stores.txt");
+    std::fs::write(&manifest, "s3://bucket/image.zarr").unwrap();
+
+    for whole in [true, false] {
+        mount_image(&s3, "/bucket/image.zarr", &[1, 2, 3]).await;
+        let reader = multi_reader(json!({"store": manifest, "whole_array": whole}));
+        let sample = reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(*sample.array.unwrap().data, [1, 2, 3]);
+        assert!(reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_none());
+
+        let requests = s3.received_requests().await.unwrap();
+        for path in ["/bucket/image.zarr/0/.zarray", "/bucket/image.zarr/0/0.0"] {
+            let hits: Vec<_> = requests.iter().filter(|r| r.url.path() == path).collect();
+            assert_eq!(hits.len(), 1, "{path}, whole_array={whole}");
+            assert_eq!(hits[0].method, "GET");
+            assert!(!hits[0].headers.contains_key("range"));
+        }
+        s3.reset().await;
+    }
+}
+
+#[tokio::test]
 async fn child_metadata_access_denial_fails_whole_array_and_slice_passes() {
     let (_env, s3) = mock_s3().await;
     let dir = tempfile::tempdir().unwrap();
