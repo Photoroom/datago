@@ -3,7 +3,7 @@ mod pixels;
 
 use self::pixels::{ImageLayout, ImageSpec};
 use crate::disk_cache::{CachedSourceConfig, DiskCache};
-use crate::image_processing::{image_to_payload, ARAwareTransform, ImageEncoding};
+use crate::image_processing::{ARAwareTransform, ImageEncoding};
 use crate::source::{check_partition, default_world_size, CachedSourceContext, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
 use futures::{stream, StreamExt};
@@ -335,14 +335,14 @@ impl Source<CachedSourceContext<'_>> for ZarrSource {
         };
         let (array, image) = match data {
             SampleData::Array(array) => (Some(array), ImagePayload::default()),
-            SampleData::Image(image) => {
-                let payload = image_to_payload(
-                    image,
-                    &self.reader.transform,
-                    &String::new(),
-                    self.reader.encoding,
-                )
+            SampleData::Image(spec, bytes) => {
+                let transform = self.reader.transform.clone();
+                let encoding = self.reader.encoding;
+                let payload = tokio::task::spawn_blocking(move || {
+                    spec.to_payload(bytes, &transform, encoding)
+                })
                 .await
+                .map_err(|e| LoadError::Fatal(format!("Zarr image task failed for {id}: {e}")))?
                 .map_err(|e| {
                     log::warn!("skipping Zarr image {id}: {e}");
                     LoadError::Skip
@@ -482,10 +482,7 @@ impl StoreReader {
             LoadError::Skip
         })?;
         let data = match image {
-            Some(spec) => SampleData::Image(spec.decode(&bytes).map_err(|e| {
-                log::warn!("skipping Zarr image {id}: {e}");
-                LoadError::Skip
-            })?),
+            Some(spec) => SampleData::Image(spec, bytes),
             None => SampleData::Array(ArrayPayload {
                 data: Arc::new(bytes),
                 shape: array.shape().to_vec(),
@@ -678,7 +675,7 @@ impl StoreReader {
 
 enum SampleData {
     Array(ArrayPayload),
-    Image(image::DynamicImage),
+    Image(ImageSpec, Vec<u8>),
 }
 
 impl OpenArray {
@@ -715,10 +712,7 @@ impl OpenArray {
             LoadError::Skip
         })?;
         let data = match self.image {
-            Some(spec) => SampleData::Image(spec.decode(&bytes).map_err(|e| {
-                log::warn!("skipping Zarr image {id}: {e}");
-                LoadError::Skip
-            })?),
+            Some(spec) => SampleData::Image(spec, bytes),
             None => SampleData::Array(ArrayPayload {
                 data: Arc::new(bytes),
                 shape: shape.to_vec(),

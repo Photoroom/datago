@@ -235,6 +235,13 @@ The existing Rust `get_sample()` remains a compatibility wrapper: it logs failur
 and returns `None`. Use `try_get_sample()` when failure must be distinguished from
 normal exhaustion. Python propagates failures through its existing read methods.
 
+### Unreleased
+
+- `crop_and_resize` now uses one centered Lanczos3 pass for 8- and 16-bit
+  images. Crop rounding can change training pixels across all sources.
+  Files, DB and WebDataset now premultiply alpha for 16-bit images as they
+  already did for 8-bit images. Zarr resizes channels independently.
+
 ### Release notes: 2026.12.3
 
 - **Breaking change:** unknown keys inside `source_config` are now rejected at
@@ -521,6 +528,12 @@ shapes apply **after** removing the leading sample axis. For `uint8` and
 respectively. `float32` supports RGB and RGBA and expects pixel values in
 `[0.0, 1.0]` (out-of-range values clamp when converting to RGB8). Other dtypes
 and shapes can be read in the default ndarray mode.
+
+For 8- and 16-bit images, `crop_and_resize` uses a single centered Lanczos3
+pass. Crop rounding and pixel values can differ from resize-then-crop.
+Files, DB and WebDataset resize with premultiplied alpha. Zarr resizes each
+channel independently, including when encoding to PNG. Explicit RGB8 conversion
+still composites grayscale-with-alpha and RGBA onto gray **after** resizing.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and

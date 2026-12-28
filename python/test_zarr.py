@@ -189,8 +189,9 @@ def test_multi_store_default_level_and_read_only_channels(tmp_path, manifest, wh
 def test_image_transforms_match_file_source(tmp_path, encoding):
     from PIL import Image
 
-    # Asymmetric RGBA pixels catch channel-order, crop alignment, and alpha errors.
+    # Opaque RGBA shares the same resize semantics across sources.
     pixels = np.arange(6 * 10 * 4, dtype="uint8").reshape(6, 10, 4)
+    pixels[..., 3] = 255
     files = tmp_path / "files"
     files.mkdir()
     Image.fromarray(pixels).save(files / "image.png")
@@ -228,6 +229,35 @@ def test_image_transforms_match_file_source(tmp_path, encoding):
     assert (payload.width, payload.height) == (4, 4)
     assert payload.is_encoded
     assert payload.data == reference.image.get_payload().data
+
+
+@pytest.mark.parametrize("channels", [2, 4])
+def test_zarr_resize_preserves_independent_channels_with_zero_alpha(tmp_path, channels):
+    pixels = np.zeros((channels, 7, 11), dtype="uint8")
+    pixels[0] = np.arange(77, dtype="uint8").reshape(7, 11)
+    zarr.create_array(store=str(tmp_path), data=pixels)
+    cfg = {
+        "crop_and_resize": True,
+        "default_image_size": 4,
+        "downsampling_ratio": 1,
+        "min_aspect_ratio": 1.0,
+        "max_aspect_ratio": 1.0,
+        "encode_format": "png",
+    }
+
+    def resize(encoded):
+        return client(
+            tmp_path,
+            "/",
+            image_layout="chw",
+            image_format="numpy",
+            image_config={**cfg, "pre_encode_images": encoded},
+        ).get_sample_auto_convert(timeout=10)["image"]
+
+    raw = resize(False)
+    assert raw[..., 0].max() > 0
+    assert not raw[..., -1].any()
+    np.testing.assert_array_equal(resize(True), raw)
 
 
 @pytest.mark.parametrize("layout", ["chw", "hwc"])
