@@ -246,6 +246,11 @@ normal exhaustion. Python propagates failures through its existing read methods.
   mixes the pass index into the seed for fresh per-epoch orders, and each rank
   mixes its `rank` into the seed. `db` currently rejects `seed` at startup.
   See [Seeded shuffling](#seeded-shuffling).
+- Load [multiple Zarr stores](#stream-a-zarr-array) from a directory, S3 prefix,
+  or manifest. Set `image_layout` to [apply image transforms](#read-zarr-samples-as-images)
+  to Zarr samples.
+- Datago now passes decoded pixels directly to Pillow without importing NumPy.
+  Each PIL image owns its pixels and remains writable.
 
 ### Release notes: 2026.12.2
 
@@ -549,7 +554,7 @@ only for the benchmark invocation.
 
 ```bash
 for chunk_samples in 1 8; do
-  uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
+  uv run --python 3.14 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
     --with typer --with tqdm python/benchmark_zarr.py --num-workers 8 --repeats 5 \
     --chunk-samples "$chunk_samples"
 done
@@ -570,12 +575,12 @@ unset, the Zarr reader defaults to the available logical CPU count, which is
 rarely the fastest setting on large machines: sweep it with `--sweep` on your
 own chunk layout.
 
-On an AMD EPYC 7R13 (2x48 cores), one sample per chunk peaks at 39,423
-samples/s with 16 tasks and falls beyond 32 tasks (12,898 samples/s at 128).
-Eight samples per chunk needs more in-flight slices so that tasks decode
-different chunks concurrently: 16, 32, and 64 tasks deliver 7,265, 11,630, and
-14,543 samples/s respectively. These are medians of five warm-cache passes;
-see the [Local Zarr](#local-zarr) plots.
+On an AMD EPYC 7R13 (2x48 cores), Datago peaks at 38,900 samples/s with
+16 tasks for one sample per chunk. Throughput drops to 13,908 samples/s at
+128 tasks. With eight samples per chunk, more in-flight slices let tasks
+decode different chunks concurrently. Throughput rises from 7,201 samples/s
+at 16 tasks to 11,978 at 32 and peaks at 15,012 at 64. The
+[Local Zarr](#local-zarr) plots show medians of five warm-cache passes.
 
 ## Process images on the fly
 
@@ -790,18 +795,18 @@ Torch processes; native thread counts can differ.
 
 ## Benchmark machine
 
-Every plot below comes from one AMD EPYC 7R13 server (2x48 cores, 192 hardware
-threads), sweeping the worker count with `--sweep`. Local data sits on an NVMe
-SSD; WebDataset shards are streamed over HTTP, so those results also depend on
-the network.
+We ran Datago 2026.12.3 with Python 3.14 on an AMD EPYC 7R13 server
+(2x48 cores, 192 hardware threads). Each plot covers 1 to 128 workers
+with `--sweep`. Local data sits on an NVMe SSD. WebDataset shards stream
+over HTTP, so those results also depend on the network.
 
 ## From disk: ImageNet
 
 ImageNet 1k images are small, which is close to a worst case for Datago: there
 is little decoding work per image to spread across cores. Data is served from
-the OS cache and the images are not processed. Datago peaks at about 7,200
-images/s with 32 workers, against about 1,100 for a Torch DataLoader, whose
-worker startup grows to 8 s at 128 workers.
+the OS cache and the images are not processed. Datago peaks at 7,876 images/s
+with 32 workers. The Torch DataLoader peaks at 1,097 images/s with 8 workers.
+At 128 workers, Torch takes 7.7 seconds to return the first image.
 
 ### AMD EPYC 7R13 (2x48 cores) - IN1k - disk - no processing
 ![AMD EPYC 7R13, ImageNet from disk](assets/epyc_in1k.png)
@@ -816,10 +821,10 @@ adds seconds of startup.
 
 ## Webdataset: FakeIN
 
-FakeIN holds low-resolution images, read through the WebDataset front end and
-compared with the webdataset library. Datago starts streaming almost instantly,
-so the gap also depends on how many samples you read. Both loaders can be
-limited by the bandwidth to the remote storage, in which case they converge.
+On FakeIN, Datago peaks at 3,822 images/s with 64 workers. The webdataset
+library peaks at 524 images/s with 32 workers. Each run includes startup
+time, so the gap depends on how many samples you read and on the bandwidth
+to remote storage.
 
 ### AMD EPYC 7R13 (2x48 cores) - FakeIN - webdataset - no processing
 ![AMD EPYC 7R13, FakeIN over HTTP](assets/epyc_wds_fakein.png)
@@ -830,11 +835,13 @@ uv run --group dev python/benchmark_webdataset.py --dataset fakein --sweep --lim
 
 ## Webdataset: PD12M
 
-PD12M holds high-resolution images, so decoding dominates and spreading it over
-cores matters more. Without processing, Datago delivers about 300 to 360
-images/s from 8 workers on, against at most 41 for webdataset. At that point
-Datago hands about 3.5 GB/s of decoded pixels to the Python process, which
-becomes the bottleneck.
+PD12M contains high-resolution photos. Without resizing, Datago peaks at
+264 images/s with 128 workers, delivering 3.28 GB/s of decoded pixels.
+The webdataset library peaks at 39 images/s with 32 workers.
+
+The loaders sample different shards, so image sizes vary between runs and
+worker counts. At 128 workers, the images averaged 4.31 megapixels for Datago
+and 5.45 for webdataset.
 
 ### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - no processing
 ![AMD EPYC 7R13, PD12M over HTTP](assets/epyc_wds_pd12m.png)
@@ -844,11 +851,10 @@ uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep --limi
 ```
 
 ### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - processing
-Adding image processing (crop and resize to Transformer compatible size buckets)
-makes the work spread more important. If you're training a diffusion model or an
-image encoder from a diverse set of images, this is likely to be the most
-realistic micro-benchmark. Smaller outputs lift the Python bottleneck: Datago
-scales to about 960 images/s at 128 workers, against at most 85 for webdataset.
+Datago crops and resizes each image to an aspect-ratio bucket of about
+one megapixel. The webdataset baseline resizes each image to 1024 x 1024.
+With these transforms, Datago peaks at 707 images/s with 128 workers and
+webdataset peaks at 70 images/s with 64 workers.
 
 ![AMD EPYC 7R13, PD12M over HTTP with crop and resize](assets/epyc_wds_pd12m_processing.png)
 
@@ -870,7 +876,7 @@ Each point is the median of five passes.
 
 ```bash
 for chunk_samples in 1 8; do
-  uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
+  uv run --python 3.14 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
     --with typer --with tqdm --with matplotlib python/benchmark_zarr.py --sweep --repeats 5 \
     --chunk-samples "$chunk_samples" --output "zarr_chunk$chunk_samples" --plot
 done
