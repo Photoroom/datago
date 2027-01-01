@@ -205,6 +205,13 @@ snapshot, and the key includes the source scope and complete URL or object
 path. Zarr array metadata still comes from S3 on every open. WebDataset
 bearer-token changes also start a fresh scope.
 
+**Shared cache entries have no payload checksum.** The cache checks file
+length, so damage that leaves the size unchanged can silently alter a sample
+or cause repeated decode failures and skipped samples. For a temporary
+training cache, use a dedicated directory per run and discard it after all
+ranks exit. If you suspect corruption, use a fresh namespace to download
+the data again.
+
 The budget covers payload bytes across namespaces in `.datago-v1`, including
 in-progress reservations. Allow extra space for filesystem overhead, headers
 and evicted files still held open by readers. Writers reclaim older entries
@@ -677,7 +684,7 @@ There are a couple of env variables which will change the behavior of the librar
 
 ## Preamble
 
-Just install the rust toolchain via rustup
+Install Rust 1.89 or newer via rustup to build Datago from source.
 
 ## [Apple Silicon MacOS only]
 
