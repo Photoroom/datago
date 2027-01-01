@@ -79,9 +79,10 @@ impl ImagePayload {
             )?;
             let pil = py.import("PIL.Image")?;
             let size = (layout.width, layout.height);
-            // The raw I;16 decoder is slow. Map the buffer and copy once
-            // so the returned image is writable and independent of Rust.
-            if let SampleType::U16 = layout.sample_type {
+            // Pillow can map these modes directly. For large images, copying
+            // the mapped pixels is faster than running the raw decoder and
+            // gives the caller writable storage independent of Rust.
+            if matches!(mode, "L" | "RGBA" | "I;16" | "I;16B") {
                 let view =
                     pil.call_method1("frombuffer", (mode, size, owner, "raw", mode, 0, 1))?;
                 return Ok(view.call_method0("copy")?.into());

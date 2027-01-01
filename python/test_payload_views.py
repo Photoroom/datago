@@ -228,39 +228,50 @@ def test_image_format_numpy_returns_zero_copy_ndarray(tmp_path):
     client.stop()
 
 
-def test_numpy_import_failure_can_be_retried(tmp_path):
-    Image.new("RGB", (4, 3)).save(tmp_path / "sample.png")
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+@pytest.mark.parametrize("pre_encode", [False, True])
+def test_pil_works_without_numpy_and_numpy_import_can_be_retried(
+    tmp_path, mode, pre_encode
+):
+    Image.new(mode, (4, 3)).save(tmp_path / "sample.png")
     script = textwrap.dedent("""
         import builtins, json, sys
+        from unittest.mock import patch
         from datago import DatagoClient
+        # Some Pillow versions import NumPy themselves during initialization.
+        from PIL import Image
+        mode, pre_encode = sys.argv[2], json.loads(sys.argv[3])
         client = DatagoClient(json.dumps({
             "source_type": "file", "source_config": {"root_path": sys.argv[1]},
             "limit": 1, "samples_buffer_size": 1,
+            "image_config": {"crop_and_resize": False, "pre_encode_images": pre_encode},
         }))
         try:
             image = client.get_sample().image
+            assert image.get_payload().is_encoded == pre_encode
             original_import = builtins.__import__
             def fail_numpy(name, *args, **kwargs):
-                if name == "numpy":
+                if name == "numpy" or name.startswith("numpy."):
                     raise ImportError("injected numpy import failure")
                 return original_import(name, *args, **kwargs)
-            builtins.__import__ = fail_numpy
-            try:
-                image.to_numpy_array()
-            except ImportError as error:
-                assert "injected numpy import failure" in str(error)
-            else:
-                raise AssertionError("NumPy import failure was swallowed")
-            finally:
-                builtins.__import__ = original_import
+            with patch("builtins.__import__", fail_numpy):
+                pil = image.to_pil_image()
+                assert isinstance(pil, Image.Image)
+                assert pil.mode == mode and pil.size == (4, 3)
+                try:
+                    image.to_numpy_array()
+                except ImportError as error:
+                    assert "injected numpy import failure" in str(error)
+                else:
+                    raise AssertionError("NumPy import failure was swallowed")
             array = image.to_numpy_array()
-            assert array.shape == (3, 4, 3)
+            assert array.shape == (3, 4, len(pil.getbands()))
             assert not array.flags.writeable
         finally:
             client.stop()
     """)
     result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
+        [sys.executable, "-c", script, str(tmp_path), mode, json.dumps(pre_encode)],
         check=False,
         capture_output=True,
         text=True,

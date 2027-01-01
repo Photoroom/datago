@@ -249,7 +249,7 @@ normal exhaustion. Python propagates failures through its existing read methods.
 - Load [multiple Zarr stores](#stream-a-zarr-array) from a directory, S3 prefix,
   or manifest. Set `image_layout` to [apply image transforms](#read-zarr-samples-as-images)
   to Zarr samples.
-- Datago now passes decoded pixels directly to Pillow without importing NumPy.
+- Datago now passes decoded pixels directly to Pillow without creating a NumPy view.
   Each PIL image owns its pixels and remains writable.
 
 ### Release notes: 2026.12.2
