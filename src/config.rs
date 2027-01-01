@@ -85,8 +85,12 @@ impl DatagoClientConfig {
                 if !matches!(config.source_type, SourceType::Zarr) {
                     return Err("pyramidal_rescale requires a Zarr source".into());
                 }
-                if !pyramid.multicrop_min_tile_std.is_finite() {
-                    return Err("multicrop_min_tile_std must be finite".into());
+                // Population std of samples in [0, 1] cannot exceed 0.5.
+                let threshold = pyramid.multicrop_min_tile_std;
+                if threshold != -1.0 && !(0.0..=0.5).contains(&threshold) {
+                    return Err(
+                        "multicrop_min_tile_std must be in [0, 0.5] or -1 to disable".into(),
+                    );
                 }
                 if pyramid.img_size == 0 {
                     return Err("pyramidal_rescale.img_size must be greater than 0".into());

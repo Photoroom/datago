@@ -79,34 +79,20 @@ impl ImageSpec {
         Ok(())
     }
 
-    pub(super) async fn to_pyramidal_payloads(
-        self,
-        bytes: Vec<u8>,
-        pyramid: PyramidalRescaleConfig,
-        encoding: ImageEncoding,
-        base_id: String,
-        limit: usize,
-    ) -> ImageResult<Vec<(String, ImagePayload)>> {
-        // Run CPU-heavy Lanczos3 resizes and tile std scans on Tokio's blocking pool
-        // so async worker threads stay free to poll in-flight S3 I/O futures.
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let _guard = cancel.clone().drop_guard();
-        tokio::task::spawn_blocking(move || {
-            self.build_pyramid(&bytes, pyramid, &base_id, limit, &cancel, encoding)
-        })
-        .await
-        .map_err(std::io::Error::other)?
-    }
-
-    fn build_pyramid(
+    /// Produce tiles in frame order on the blocking pool. The sink blocks
+    /// when its bounded queue is full and returns false when the reader stops.
+    pub(super) fn build_pyramid(
         self,
         bytes: &[u8],
         pyramid: PyramidalRescaleConfig,
-        base_id: &str,
-        limit: usize,
-        cancel: &tokio_util::sync::CancellationToken,
         encoding: ImageEncoding,
-    ) -> ImageResult<Vec<(String, ImagePayload)>> {
+        limit: usize,
+        cancelled: impl Fn() -> bool,
+        mut emit: impl FnMut(String, ImagePayload) -> bool,
+    ) -> ImageResult<()> {
+        if limit == 0 || cancelled() {
+            return Ok(());
+        }
         let img_size = pyramid.img_size;
         self.check_tile_size(img_size)
             .map_err(std::io::Error::other)?;
@@ -146,29 +132,44 @@ impl ImageSpec {
         let mut dst_plane = (channels > 1 && matches!(self.layout, ImageLayout::Chw))
             .then(|| fr::images::Image::new(img_size, img_size, plane_pixel_type));
 
-        let finish = |data| self.finish_resize(data, img_size, img_size, encoding);
-        let mut results = Vec::new();
-        let emit_full = self.width > img_size || self.height > img_size;
-        if emit_full {
-            let side = self.width.min(self.height);
-            let left = (self.width - side) / 2;
-            let top = (self.height - side) / 2;
+        let mut remaining = limit;
+        let mut send = |suffix, mut data: Vec<u8>, resized| -> ImageResult<bool> {
+            // Lanczos has negative lobes. Keep normalized floats in range,
+            // including before RGB8 conversion or alpha compositing.
+            if resized && plane_pixel_type == fr::PixelType::F32 {
+                for value in data.as_chunks_mut::<4>().0 {
+                    *value = f32::from_ne_bytes(*value).clamp(0.0, 1.0).to_ne_bytes();
+                }
+            }
+            let payload = self.finish_resize(data, img_size, img_size, encoding)?;
+            remaining -= 1;
+            Ok(emit(suffix, payload) && remaining != 0)
+        };
+
+        let side = self.width.min(self.height);
+        let overview = (self.width > img_size || self.height > img_size).then_some((
+            (self.width - side) / 2,
+            (self.height - side) / 2,
+            side,
+        ));
+        if overview.is_some() {
             let data = self.resize_raw(
                 bytes,
                 (pixel_type, plane_pixel_type),
                 (img_size, img_size),
-                Some((left, top, side)),
+                overview,
                 &mut resizer,
                 dst_plane.as_mut(),
             )?;
-            results.push((format!("{base_id}#full"), finish(data)?));
+            if !send("full".into(), data, true)? {
+                return Ok(());
+            }
         }
 
         // Collect power-of-two tile sizes from img_size up to min(width, height).
-        let min_side = self.width.min(self.height);
         let mut scales = Vec::new();
         let mut tile_size = img_size;
-        while tile_size <= min_side {
+        while tile_size <= side {
             let ny = self.height / tile_size;
             let nx = self.width / tile_size;
             if tile_size == img_size || ny > 1 || nx > 1 {
@@ -187,18 +188,23 @@ impl ImageSpec {
             let left0 = (self.width - nx * tile_size) / 2;
             for iy in 0..ny {
                 for ix in 0..nx {
-                    if results.len() == limit || cancel.is_cancelled() {
-                        return Ok(results);
+                    if cancelled() {
+                        return Ok(());
                     }
                     let top = top0 + iy * tile_size;
                     let left = left0 + ix * tile_size;
+                    // A rectangular frame can have a grid square identical
+                    // to the unfiltered overview. Emit that region only once.
+                    if overview == Some((left, top, tile_size)) {
+                        continue;
+                    }
                     if pyramid.multicrop_min_tile_std > 0.0
                         && !self.tile_passes(
                             bytes,
                             top,
                             left,
                             tile_size,
-                            f64::from(pyramid.multicrop_min_tile_std),
+                            pyramid.multicrop_min_tile_std,
                         )
                     {
                         continue;
@@ -215,11 +221,17 @@ impl ImageSpec {
                             dst_plane.as_mut(),
                         )?
                     };
-                    results.push((format!("{base_id}#s{tile_size}_r{iy}_c{ix}"), finish(data)?));
+                    if !send(
+                        format!("s{tile_size}_r{iy}_c{ix}"),
+                        data,
+                        tile_size != img_size,
+                    )? {
+                        return Ok(());
+                    }
                 }
             }
         }
-        Ok(results)
+        Ok(())
     }
 
     fn fast_resize_types(self) -> Option<(fr::PixelType, fr::PixelType)> {
@@ -394,12 +406,20 @@ impl ImageSpec {
         };
         (0..channels)
             .map(|c| {
+                // Variance is translation invariant. Centering at the first
+                // pixel keeps flat float tiles exactly flat even for tiny gates.
+                let offset = c * channel_stride;
+                let origin = if channel_bytes == 4 || count > (1 << 21) as f64 {
+                    read_val(bytes, offset + (top * w + left) * stride)
+                } else {
+                    0.0
+                };
                 let mut sum = 0.0;
                 let mut sum_sq = 0.0;
                 for y in top..top + s {
                     let row = y * w;
                     for x in left..left + s {
-                        let v = read_val(bytes, c * channel_stride + (row + x) * stride);
+                        let v = read_val(bytes, offset + (row + x) * stride) - origin;
                         sum += v;
                         sum_sq += v * v;
                     }
@@ -811,8 +831,34 @@ mod tests {
         let spec = ImageSpec::new(ImageLayout::Chw, &[2, 3], "uint8", raw).unwrap();
         assert!(spec.decode(&[0u8; 5]).is_err());
     }
-    #[tokio::test]
-    async fn pyramidal_rescale_emits_full_plus_intermediate_plus_native_tiles() {
+
+    impl ImageSpec {
+        fn collect_tiles(
+            self,
+            bytes: Vec<u8>,
+            pyramid: PyramidalRescaleConfig,
+            encoding: ImageEncoding,
+            base_id: &str,
+            limit: usize,
+        ) -> ImageResult<Vec<(String, ImagePayload)>> {
+            let mut tiles = Vec::new();
+            self.build_pyramid(
+                &bytes,
+                pyramid,
+                encoding,
+                limit,
+                || false,
+                |suffix, payload| {
+                    tiles.push((format!("{base_id}#{suffix}"), payload));
+                    true
+                },
+            )?;
+            Ok(tiles)
+        }
+    }
+
+    #[test]
+    fn pyramidal_rescale_emits_full_plus_intermediate_plus_native_tiles() {
         // 4x64x64 with img_size=16 mirrors 4x2048x2048 with img_size=512:
         // 1 full (64->16) + 4 mid (32->16) + 16 native (16x16) = 21 samples.
         let (c, h, w) = (4usize, 64usize, 64usize);
@@ -836,15 +882,13 @@ mod tests {
             img_size: 16,
             multicrop_min_tile_std: -1.0,
         };
+        let limited = spec
+            .collect_tiles(bytes.clone(), pyramid, ImageEncoding::default(), "fov0", 2)
+            .unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[1].0, "fov0#s32_r0_c0");
         let out = spec
-            .to_pyramidal_payloads(
-                bytes,
-                pyramid,
-                ImageEncoding::default(),
-                "fov0".into(),
-                usize::MAX,
-            )
-            .await
+            .collect_tiles(bytes, pyramid, ImageEncoding::default(), "fov0", usize::MAX)
             .unwrap();
         assert_eq!(out.len(), 21);
         assert_eq!(out[0].0, "fov0#full");
@@ -889,8 +933,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn pyramidal_rescale_tile_std_gate_drops_barren_tiles() {
+    #[test]
+    fn pyramidal_rescale_tile_std_gate_drops_barren_tiles() {
         // 4x64x64 frame: flat zero everywhere except a high-contrast pattern in top-left 16x16.
         let (c, h, w) = (4usize, 64usize, 64usize);
         let mut bytes = vec![0u8; c * h * w * 2];
@@ -913,22 +957,15 @@ mod tests {
             multicrop_min_tile_std: 0.05,
         };
         let out = spec
-            .to_pyramidal_payloads(
-                bytes,
-                pyramid,
-                ImageEncoding::default(),
-                "fov1".into(),
-                usize::MAX,
-            )
-            .await
+            .collect_tiles(bytes, pyramid, ImageEncoding::default(), "fov1", usize::MAX)
             .unwrap();
         let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
         // Full overview + 1 foreground 32x32 tile (r0_c0) + 1 foreground 16x16 tile (r0_c0).
         assert_eq!(ids, vec!["fov1#full", "fov1#s32_r0_c0", "fov1#s16_r0_c0"]);
     }
 
-    #[tokio::test]
-    async fn pyramidal_rescale_exact_size_and_too_small() {
+    #[test]
+    fn pyramidal_rescale_exact_size_and_too_small() {
         let spec = ImageSpec::new(
             ImageLayout::Chw,
             &[2, 16, 16],
@@ -942,14 +979,13 @@ mod tests {
             multicrop_min_tile_std: -1.0,
         };
         let out = spec
-            .to_pyramidal_payloads(
+            .collect_tiles(
                 bytes,
                 pyramid,
                 ImageEncoding::default(),
-                "exact".into(),
+                "exact",
                 usize::MAX,
             )
-            .await
             .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "exact#s16_r0_c0");
@@ -961,20 +997,18 @@ mod tests {
             ImageEncoding::default(),
         )
         .unwrap();
-        let err = small
-            .to_pyramidal_payloads(
-                vec![0u8; 2 * 8 * 16],
-                pyramid,
-                ImageEncoding::default(),
-                "sm".into(),
-                usize::MAX,
-            )
-            .await;
+        let err = small.collect_tiles(
+            vec![0u8; 2 * 8 * 16],
+            pyramid,
+            ImageEncoding::default(),
+            "sm",
+            usize::MAX,
+        );
         assert!(err.is_err());
     }
 
-    #[tokio::test]
-    async fn pyramidal_rescale_supports_float32_3ch_and_4ch() {
+    #[test]
+    fn pyramidal_rescale_supports_float32_3ch_and_4ch() {
         for channels in [3usize, 4usize] {
             let (h, w) = (32usize, 32usize);
             let mut bytes = Vec::with_capacity(channels * h * w * 4);
@@ -1002,14 +1036,13 @@ mod tests {
                 multicrop_min_tile_std: 0.05,
             };
             let out = spec
-                .to_pyramidal_payloads(
+                .collect_tiles(
                     bytes,
                     pyramid,
                     ImageEncoding::default(),
-                    "f32fov".into(),
+                    "f32fov",
                     usize::MAX,
                 )
-                .await
                 .unwrap();
             // 1 full + 4 native 16x16 tiles = 5 samples.
             assert_eq!(out.len(), 5);

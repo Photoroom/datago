@@ -532,7 +532,7 @@ independent of `image_format`.
 Set `image_layout` (`"chw"` or `"hwc"`) in `source_config` to opt into the
 shared `image_config` pipeline for crop/resize, RGB8 conversion, and PNG/JPEG
 encoding in the workers. Leaving `image_layout` unset keeps ndarray mode
-(`sample.array`), even when `image_config` is configured. For example, to read
+(`sample.array`). Pyramid tiling requires an explicit layout. To read
 each channel-first image as a 224 × 224 RGB NumPy array:
 
 ```python
@@ -573,27 +573,32 @@ still composites grayscale-with-alpha and RGBA onto gray **after** resizing.
 
 Set `source_config.image_layout` to `"chw"` or `"hwc"` and use
 `"image_config": {"pyramidal_rescale": {"img_size": 512, "multicrop_min_tile_std": 0.025}}`.
-This replaces `crop_and_resize`. Both frame dimensions must be at least
-`img_size`. A 2048 × 2048 frame produces up to 21 samples, each 512 × 512.
+This Zarr-only option cannot be combined with `crop_and_resize`. Both frame
+dimensions must be at least `img_size`. A 2048 × 2048 frame produces up to
+21 samples, each 512 × 512.
 
-- `#full` is the resized center square, emitted whenever either side exceeds
-  the target. It bypasses the contrast filter.
+- `#full` is the largest centered square, resized whenever needed. It bypasses
+  the filter and appears only if at least one side exceeds `img_size`.
 - `#s1024_r0_c0` through `#s1024_r1_c1` are resized crops.
 - `#s512_r0_c0` through `#s512_r3_c3` are native crops.
 
-Each scale uses a centered, non-overlapping grid of complete squares. The
-first column starts at `(width % tile_size) // 2` and rows follow the same rule.
-The overview centers the largest square that fits, rounding offsets down.
-Lanczos resampling only reads pixels inside the selected square.
+Grids use complete, non-overlapping squares at powers of two times `img_size`.
+Each starts at `(width % tile_size) // 2` horizontally and similarly for height.
+The overview also rounds offsets down. A grid crop identical to the overview
+is emitted only as `#full`. Lanczos resampling stays inside each crop.
 
-A positive threshold keeps tiles whose largest per-channel population standard
-deviation reaches the threshold. Omit it to keep all tiles. Integer values
-are scaled by 255 or 65535, including 12-bit data stored in `uint16`.
-Float32 RGB and RGBA frames must contain finite values in [0, 1].
+Set `multicrop_min_tile_std` in (0, 0.5] to keep tiles where at least one
+channel reaches that population standard deviation before resizing. Omit it
+or use 0 or -1 to disable filtering. Integer values are scaled by 255 or
+65535, including 12-bit data stored in `uint16`. Float32 RGB and RGBA inputs
+must be finite and in [0, 1]. Resized floats are clamped to that range.
 
-`limit` counts emitted tiles. Tiles from one frame arrive together, coarse
-to fine. Shuffle downstream before batching if you need mixed frames.
-`random_sampling` shuffles inputs only.
+**Shuffle downstream before batching** if you need mixed frames. Tiles from
+each frame arrive together, coarse to fine. `random_sampling` shuffles inputs
+only. `limit` counts delivered tiles, so filtering can leave distributed ranks
+with different sample counts. Each active task can hold a frame, its first
+tile and up to 20 queued tiles plus one being built. Reduce `DATAGO_MAX_TASKS`
+to lower peak memory.
 
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and

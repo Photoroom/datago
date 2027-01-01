@@ -319,3 +319,64 @@ assert DatagoClient(sys.argv[1]).get_sample(timeout=10).array.tolist() == [1, 2]
     (tmp_path / "images/field/zarr.json").write_text("invalid")
     with pytest.raises(ValueError, match="cannot open"):
         slice_reader(**options, cache_namespace="v1").start()
+
+
+@pytest.mark.parametrize(
+    "s3_store",
+    [("/fov_0403.zarr/0/c/0/0/0", status) for status in (None, 403, 503)],
+    indirect=True,
+)
+def test_pyramid_s3_slow_or_failed_frame(tmp_path, s3_store, monkeypatch):
+    monkeypatch.setenv("DATAGO_MAX_TASKS", "2")
+    stores = ["fov_0403.zarr", "second.zarr"]
+    (tmp_path / "stores.txt").write_text(
+        "\n".join(f"s3://bucket/{store}" for store in stores)
+    )
+    for i, store in enumerate(stores):
+        frame = np.full((4, 32, 32), i, dtype="uint16")
+        group = zarr.open_group(str(tmp_path / store), mode="w", zarr_format=3)
+        group.create_array("0", data=frame, chunks=frame.shape)
+    reader = DatagoClient(
+        json.dumps(
+            {
+                "source_type": "zarr",
+                "source_config": {
+                    "store": "s3://bucket/stores.txt",
+                    "image_layout": "chw",
+                },
+                "image_config": {"pyramidal_rescale": {"img_size": 8}},
+                "image_format": "numpy",
+                "limit": 100,
+                "samples_buffer_size": 1,
+            }
+        )
+    )
+    release, status = s3_store
+
+    def check_frame(i):
+        for suffix in ["full"] + [
+            f"s{side}_r{row}_c{col}"
+            for side in (16, 8)
+            for row in range(32 // side)
+            for col in range(32 // side)
+        ]:
+            sample = reader.get_sample_auto_convert(timeout=5)
+            assert sample["id"] == f"s3://bucket/{stores[i]}/0#{suffix}"
+            np.testing.assert_array_equal(
+                sample["image"], np.full((8, 8, 4), i, dtype="uint16"), strict=True
+            )
+
+    try:
+        # The first frame's chunk is blocked. The second must still stream.
+        check_frame(1)
+        release.set()
+        if status:
+            with pytest.raises(RuntimeError, match="fov_0403.zarr") as error:
+                reader.get_sample(timeout=180)
+            assert str(status) in str(error.value)
+        else:
+            check_frame(0)
+            assert reader.get_sample(timeout=5) is None
+    finally:
+        release.set()
+        reader.stop()

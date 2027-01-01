@@ -6,6 +6,7 @@ use crate::disk_cache::{CachedSourceConfig, DiskCache};
 use crate::image_processing::{ARAwareTransform, ImageEncoding, PyramidalRescaleConfig};
 use crate::source::{check_partition, default_world_size, CachedSourceContext, LoadError, Source};
 use crate::structs::{ArrayPayload, ImagePayload, PythonImagePayload, Sample};
+use crate::worker_utils::SampleBatch;
 use futures::{stream, StreamExt};
 use rand::{seq::SliceRandom, Rng};
 use serde::Deserialize;
@@ -180,7 +181,7 @@ fn shared_chunk_cache(
     })
 }
 
-impl<'a> Source<CachedSourceContext<'a>> for ZarrSource {
+impl Source<CachedSourceContext<'_>> for ZarrSource {
     const NAME: &'static str = "zarr";
     type Config = CachedSourceConfig<Config>;
     type Item = Item;
@@ -323,21 +324,10 @@ impl<'a> Source<CachedSourceContext<'a>> for ZarrSource {
     }
 
     async fn load(&self, item: Item) -> Result<Sample, LoadError> {
-        self.load_many(item, 1)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(LoadError::Skip)
+        self.load_many(item, 1).await.map(|batch| batch.first)
     }
 
-    async fn load_many(
-        &self,
-        item: Item,
-        limit: usize,
-    ) -> Result<
-        impl IntoIterator<Item = Sample, IntoIter: Send> + Send + 'static + use<'a>,
-        LoadError,
-    > {
+    async fn load_many(&self, item: Item, limit: usize) -> Result<SampleBatch, LoadError> {
         let reader = self.reader.clone();
         let collection = self.collection.clone();
         let root = self.config.store.clone();
@@ -368,27 +358,29 @@ impl<'a> Source<CachedSourceContext<'a>> for ZarrSource {
             latents: Default::default(),
         };
         match data {
-            SampleData::Array(array) => {
-                Ok(vec![make_sample(id, Some(array), ImagePayload::default())])
-            }
+            SampleData::Array(array) => Ok(SampleBatch::single(make_sample(
+                id,
+                Some(array),
+                ImagePayload::default(),
+            ))),
             SampleData::Image(spec, bytes) => {
                 if let Some(pyramid) = self.reader.pyramidal_rescale {
-                    let payloads = spec
-                        .to_pyramidal_payloads(
-                            bytes,
+                    let encoding = self.reader.encoding;
+                    return SampleBatch::spawn_blocking(move |tx| {
+                        spec.build_pyramid(
+                            &bytes,
                             pyramid,
-                            self.reader.encoding,
-                            id.clone(),
+                            encoding,
                             limit,
+                            || tx.is_closed(),
+                            |suffix, payload| {
+                                let sample = make_sample(format!("{id}#{suffix}"), None, payload);
+                                tx.blocking_send(sample).is_ok()
+                            },
                         )
-                        .await
-                        .map_err(|e| {
-                            LoadError::Fatal(format!("cannot build pyramid for {id}: {e}"))
-                        })?;
-                    return Ok(payloads
-                        .into_iter()
-                        .map(|(tile_id, payload)| make_sample(tile_id, None, payload))
-                        .collect());
+                        .map_err(|e| format!("cannot build pyramid for {id}: {e}"))
+                    })
+                    .await;
                 }
                 let transform = self.reader.transform.clone();
                 let encoding = self.reader.encoding;
@@ -401,7 +393,7 @@ impl<'a> Source<CachedSourceContext<'a>> for ZarrSource {
                     log::warn!("skipping Zarr image {id}: {e}");
                     LoadError::Skip
                 })?;
-                Ok(vec![make_sample(id, None, payload)])
+                Ok(SampleBatch::single(make_sample(id, None, payload)))
             }
         }
     }

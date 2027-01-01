@@ -1,7 +1,7 @@
 //! The seam between front ends and the back end.
 //!
 //! A front end is a [`Source`]: it knows where samples come from (`enumerate`)
-//! and how to prepare one of them (`load`). The back end is [`launch`]: it owns
+//! and how to prepare samples (`load` or `load_many`). [`launch`] owns
 //! the queues, the threads and runtime, bounded concurrency, the sample limit,
 //! cancellation and failure reporting, identically for every source.
 //!
@@ -20,7 +20,7 @@ use crate::error::DatagoError;
 use crate::image_processing::{ARAwareTransform, ImageEncoding, PyramidalRescaleConfig};
 use crate::pipeline::PipelineControl;
 use crate::structs::{DatagoEngine, Sample};
-use crate::worker_utils::{max_tasks_from_env, run_worker};
+use crate::worker_utils::{max_tasks_from_env, run_worker, SampleBatch};
 use log::{debug, info};
 use serde::de::DeserializeOwned;
 use std::future::Future;
@@ -81,13 +81,8 @@ pub(crate) trait Source<C = SourceContext>: Send + Sync + Sized + 'static {
         &self,
         item: Self::Item,
         _limit: usize,
-    ) -> impl Future<
-        Output = Result<
-            impl IntoIterator<Item = Sample, IntoIter: Send> + Send + 'static + use<Self, C>,
-            LoadError,
-        >,
-    > + Send {
-        async move { self.load(item).await.map(std::iter::once) }
+    ) -> impl Future<Output = Result<SampleBatch, LoadError>> + Send {
+        async move { self.load(item).await.map(SampleBatch::single) }
     }
 
     /// How many `load` calls may be in flight at once.

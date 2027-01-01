@@ -86,17 +86,17 @@ impl ImageEncoding {
 }
 
 /// Expand each image into multi-scale tiles (`#full`, intermediate power-of-two
-/// scales, and native `img_size` tiles). Note that client `limit` counts emitted
-/// tiles rather than source items.
+/// scales, and native `img_size` tiles). Client `limit` counts emitted tiles.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PyramidalRescaleConfig {
     pub img_size: u32,
 
     #[serde(default = "default_multicrop_min_tile_std")]
-    pub multicrop_min_tile_std: f32,
+    pub multicrop_min_tile_std: f64,
 }
 
-fn default_multicrop_min_tile_std() -> f32 {
+fn default_multicrop_min_tile_std() -> f64 {
     -1.0
 }
 
