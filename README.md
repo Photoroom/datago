@@ -287,6 +287,11 @@ normal exhaustion. Python propagates failures through its existing read methods.
   mixes the pass index into the seed for fresh per-epoch orders, and each rank
   mixes its `rank` into the seed. `db` currently rejects `seed` at startup.
   See [Seeded shuffling](#seeded-shuffling).
+- Load [multiple Zarr stores](#stream-a-zarr-array) from a directory, S3 prefix,
+  or manifest. Set `image_layout` to [apply image transforms](#read-zarr-samples-as-images)
+  to Zarr samples.
+- Datago now passes decoded pixels directly to Pillow without creating a NumPy view.
+  Each PIL image owns its pixels and remains writable.
 
 ### Release notes: 2026.12.2
 
@@ -596,7 +601,7 @@ only for the benchmark invocation.
 
 ```bash
 for chunk_samples in 1 8; do
-  uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
+  uv run --python 3.14 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
     --with typer --with tqdm python/benchmark_zarr.py --num-workers 8 --repeats 5 \
     --chunk-samples "$chunk_samples"
 done
@@ -611,18 +616,9 @@ array, and rotate reader order. Results use the median pass over `--repeats`.
 defaults for internal codec and I/O threads. Add `--with matplotlib` to use
 `--plot` (see [Python benchmarks](#python-benchmarks)).
 
-The number of in-flight loads is set by `DATAGO_MAX_TASKS` in an application
-and by `--num-workers` in this benchmark (default 4). When the variable is
-unset, the Zarr reader defaults to the available logical CPU count, which is
-rarely the fastest setting on large machines: sweep it with `--sweep` on your
-own chunk layout.
-
-On an AMD EPYC 7R13 (2x48 cores), one sample per chunk peaks at 39,423
-samples/s with 16 tasks and falls beyond 32 tasks (12,898 samples/s at 128).
-Eight samples per chunk needs more in-flight slices so that tasks decode
-different chunks concurrently: 16, 32, and 64 tasks deliver 7,265, 11,630, and
-14,543 samples/s respectively. These are medians of five warm-cache passes;
-see the [Local Zarr](#local-zarr) plots.
+The best concurrency depends on the chunk layout. Run `--sweep` to compare
+worker counts, then set `DATAGO_MAX_TASKS` in your application. See the
+[local Zarr plots](#local-zarr) for examples.
 
 ## Process images on the fly
 
@@ -788,136 +784,113 @@ Create a new tag and a new release in this repo, a new package will be pushed au
 </details>
 
 <details> <summary><strong>Benchmarks</strong></summary>
-As usual, benchmarks are a tricky game, and you shouldn't read too much into the following plots but do your own tests. Some python benchmark examples are provided in the [python](./python/) folder.
 
-In general, Datago will be impactful if you want to load a lot of images very fast, but if you consume them as you go at a more leisurely pace then it's not really needed. The more CPU work there is with the images and the higher quality they are, the more Datago will shine.
+Use the plots as a starting point. To choose a worker count, run the
+benchmarks with your own data, transforms and storage.
 
 ## Python benchmarks
 
-There is one script per front end in [python](./python/), each comparing Datago
-with a common alternative: `benchmark_filesystem.py` (Torch `ImageFolder`),
-`benchmark_webdataset.py` (the webdataset library), `benchmark_zarr.py`
-(TensorStore and Zarr-Python) and `benchmark_db.py` (Datago only). They share
-`benchmark_utils.py` and accept the same options:
+The [Python scripts](./python/) compare Datago with Torch `ImageFolder`,
+the webdataset library, TensorStore and Zarr-Python. The database
+benchmark (`benchmark_db.py`) measures Datago alone.
 
-- `--limit` samples per loader and `--num-workers`, which sets both Datago's
-  in-flight tasks (`DATAGO_MAX_TASKS`) and the alternative's workers;
-- `--sweep` to run every power of two up to the CPU count instead;
-- `--output` (a path prefix) for the JSON results, and `--plot` to also save
-  `<output>.png`, drawing `--plot-metric` (`fps` by default) per worker count.
-
-Every run reports FPS, FPS after the first sample, time to the first sample,
-MP/s and MB/s. Pixels count output spatial positions (`width * height`),
-independent of channel count or bit depth.
+- Set `--limit` for the sample count per loader.
+- Use `--num-workers` for a single run or `--sweep` to try powers of two
+  up to the CPU count. Workers correspond to in-flight tasks in Datago
+  and processes in Torch.
+- Use `--output` to name the JSON results and `--plot` to save a chart.
+  The default metric is samples per second. For images of different sizes,
+  try `--plot-metric megapixels_per_second` to compare output pixel rates.
 
 ## Filesystem throughput: Python
 
-Compare NumPy and PIL output with the native Rust filesystem benchmark
-(`examples/benchmark_filesystem.rs`) to assess Python conversion overhead:
+Compare NumPy and PIL output with the [native Rust benchmark](#native-filesystem-benchmark)
+using the same images, options and filesystem cache state. Python timings
+include object creation and progress reporting.
 
 ```bash
-# Full Python NumPy output; remove --no-compare-torch to include Torch.
-uv run --group dev python/benchmark_filesystem.py --root-path /path/to/images --limit 2000 --num-workers 8 --image-format numpy --no-compare-torch
-# PIL output with the same pipeline settings.
-uv run --group dev python/benchmark_filesystem.py --root-path /path/to/images --limit 2000 --num-workers 8 --image-format pil --no-compare-torch
+for format in numpy pil; do
+  uv run --group dev python/benchmark_filesystem.py --root-path /path/to/images \
+    --limit 2000 --num-workers 8 --image-format "$format" --no-compare-torch --output "fs_$format"
+done
 ```
 
-The Python benchmark accepts `--crop-and-resize` for 1024 × 1024 output. Resized
-runs count output pixels. It uses a 256-sample buffer, includes construction/startup
-in elapsed time, excludes cleanup, and reports an error if the source cannot supply
-the limit.
-The full Python report uses `startup_seconds` for time to the first sample
-and `steady_fps` for the rate after it (`null` for a single-sample run).
-
-Use release builds for the extension, identical options
-and an RGB8 corpus, and repeated runs with comparable filesystem cache state.
-Raw versus converted Python output includes conversion and object creation.
-Python progress reporting also adds work. `num_workers` controls Datago tasks and
-Torch processes; native thread counts can differ.
+Add `--crop-and-resize` for square crops. The JSON report includes time to
+the first sample (`startup_seconds`) and throughput after it (`steady_fps`).
 
 ## Benchmark machine
 
-Every plot below comes from one AMD EPYC 7R13 server (2x48 cores, 192 hardware
-threads), sweeping the worker count with `--sweep`. Local data sits on an NVMe
-SSD; WebDataset shards are streamed over HTTP, so those results also depend on
-the network.
+These plots show a release build on a dual AMD EPYC 7R13 server.
+ImageNet and WebDataset include startup. For the full setup and
+paired measurements, see [PR #200](https://github.com/Photoroom/datago/pull/200).
 
 ## From disk: ImageNet
 
-ImageNet 1k images are small, which is close to a worst case for Datago: there
-is little decoding work per image to spread across cores. Data is served from
-the OS cache and the images are not processed. Datago peaks at about 7,200
-images/s with 32 workers, against about 1,100 for a Torch DataLoader, whose
-worker startup grows to 8 s at 128 workers.
+Both loaders read images from a warm filesystem cache without resizing.
 
-### AMD EPYC 7R13 (2x48 cores) - IN1k - disk - no processing
 ![AMD EPYC 7R13, ImageNet from disk](assets/epyc_in1k.png)
 
-One liner to repro locally (rebuilding the package):
 ```bash
-DATAGO_TEST_FILESYSTEM=$PATH_TO_YOUR_TEST_DATA uv run --reinstall-package datago --python 3.14 --group dev python/benchmark_filesystem.py --sweep --limit 5000 --plot
+DATAGO_TEST_FILESYSTEM="$PATH_TO_YOUR_TEST_DATA" uv run --reinstall-package datago \
+  --python 3.14 --group dev python/benchmark_filesystem.py --sweep --limit 5000 --plot
 ```
-Torch workers use the `fork` start method by default (`--torch-start-method`).
-Python 3.14 defaults to `forkserver`, which re-imports Torch in every worker and
-adds seconds of startup.
 
-## Webdataset: FakeIN
+This benchmark starts Torch workers with `fork` by default. Set `--torch-start-method` to match
+your application, since process startup can dominate short runs.
 
-FakeIN holds low-resolution images, read through the WebDataset front end and
-compared with the webdataset library. Datago starts streaming almost instantly,
-so the gap also depends on how many samples you read. Both loaders can be
-limited by the bandwidth to the remote storage, in which case they converge.
+## WebDataset: FakeIN
 
-### AMD EPYC 7R13 (2x48 cores) - FakeIN - webdataset - no processing
+Both loaders stream shards over HTTP, so throughput depends on network bandwidth.
+
 ![AMD EPYC 7R13, FakeIN over HTTP](assets/epyc_wds_fakein.png)
 
 ```bash
-uv run --group dev python/benchmark_webdataset.py --dataset fakein --sweep --limit 2000 --plot
+uv run --group dev python/benchmark_webdataset.py --dataset fakein --sweep \
+  --limit 2000 --output fakein --plot
 ```
 
-## Webdataset: PD12M
+## WebDataset: PD12M
 
-PD12M holds high-resolution images, so decoding dominates and spreading it over
-cores matters more. Without processing, Datago delivers about 300 to 360
-images/s from 8 workers on, against at most 41 for webdataset. At that point
-Datago hands about 3.5 GB/s of decoded pixels to the Python process, which
-becomes the bottleneck.
+The loaders sample different shards of high-resolution photos. Image sizes
+can vary between runs, even at the same worker count.
 
-### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - no processing
+### Original resolution
+
 ![AMD EPYC 7R13, PD12M over HTTP](assets/epyc_wds_pd12m.png)
 
 ```bash
-uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep --limit 2000 --plot
+uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep \
+  --limit 2000 --output pd12m --plot
 ```
 
-### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - processing
-Adding image processing (crop and resize to Transformer compatible size buckets)
-makes the work spread more important. If you're training a diffusion model or an
-image encoder from a diverse set of images, this is likely to be the most
-realistic micro-benchmark. Smaller outputs lift the Python bottleneck: Datago
-scales to about 960 images/s at 128 workers, against at most 85 for webdataset.
+### Crop and resize
+
+Datago crops and resizes to aspect-ratio buckets of about one megapixel.
+The webdataset baseline resizes each image to 1024 × 1024.
 
 ![AMD EPYC 7R13, PD12M over HTTP with crop and resize](assets/epyc_wds_pd12m_processing.png)
 
 ```bash
-uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep --limit 2000 --crop-and-resize --plot
+uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep \
+  --limit 2000 --crop-and-resize --output pd12m_resize --plot
 ```
 
 ## Local Zarr
 
-A seeded 512 x 256 x 256 `uint16` Zarr v3 array, read one slice at a time from a
-warm cache, as described in [Benchmark Zarr readers](#benchmark-zarr-readers).
-Each point is the median of five passes.
+The [Zarr benchmark](#benchmark-zarr-readers) reads slices from a warm
+cache. Each point shows the median of five passes.
 
-### AMD EPYC 7R13 (2x48 cores) - Zarr v3 - one sample per chunk
-![AMD EPYC 7R13, Zarr with one sample per chunk](assets/epyc_zarr_chunk1.png)
+### One sample per chunk
 
-### AMD EPYC 7R13 (2x48 cores) - Zarr v3 - eight samples per chunk
-![AMD EPYC 7R13, Zarr with eight samples per chunk](assets/epyc_zarr_chunk8.png)
+![Zarr v3 with one sample per chunk](assets/epyc_zarr_chunk1.png)
+
+### Eight samples per chunk
+
+![Zarr v3 with eight samples per chunk](assets/epyc_zarr_chunk8.png)
 
 ```bash
 for chunk_samples in 1 8; do
-  uv run --python 3.13 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
+  uv run --python 3.14 --with tensorstore==0.1.87 --with zarr==3.4.2 --with zarrs==0.2.3 \
     --with typer --with tqdm --with matplotlib python/benchmark_zarr.py --sweep --repeats 5 \
     --chunk-samples "$chunk_samples" --output "zarr_chunk$chunk_samples" --plot
 done
