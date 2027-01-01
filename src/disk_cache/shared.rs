@@ -14,12 +14,37 @@ use tempfile::NamedTempFile;
 
 const HEADER: u64 = 8;
 
+// A concurrent fork can keep an open file description alive even after
+// we close our descriptor. Explicitly release the lock at the end of the
+// session or write so the child cannot delay recovery or block writers.
+struct LockFile {
+    file: File,
+}
+
+impl LockFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub(super) struct Shared {
     dir: PathBuf,
     scope: [u8; 32],
     budget: u64,
     // A shared lock for the lifetime of every rank using this directory.
-    session: File,
+    session: LockFile,
 }
 
 impl Shared {
@@ -53,7 +78,7 @@ impl Shared {
             }
         }
         let cache = Arc::new(Self {
-            session: Self::lock_file(&dir.join("session"))?,
+            session: LockFile::open(&dir.join("session"))?,
             dir,
             scope: sha256(&serde_json::to_vec(&(namespace, store))?),
             budget: budget as u64,
@@ -62,16 +87,17 @@ impl Shared {
         // The usage lock serializes opens, including the switch to a shared
         // lock. Only the first live rank needs to recover abandoned downloads.
         // Later crashes are also recovered on the next pressure scan.
-        match cache.session.try_lock() {
+        let session = &cache.session.file;
+        match session.try_lock() {
             Ok(()) => {
-                cache.session.unlock()?;
+                session.unlock()?;
                 let used = cache.scan(cache.budget)?;
-                lock.write_all(&used.to_le_bytes())?;
+                lock.file.write_all(&used.to_le_bytes())?;
             }
             Err(fs::TryLockError::WouldBlock) => (),
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
-        cache.session.lock_shared()?;
+        session.lock_shared()?;
         Ok(cache)
     }
 
@@ -86,19 +112,10 @@ impl Shared {
         self.dir.join(name)
     }
 
-    fn lock_file(path: &Path) -> io::Result<File> {
-        File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-    }
-
-    fn lock(&self) -> io::Result<File> {
-        let file = Self::lock_file(&self.dir.join("usage"))?;
-        file.lock()?;
-        Ok(file)
+    fn lock(&self) -> io::Result<LockFile> {
+        let lock = LockFile::open(&self.dir.join("usage"))?;
+        lock.file.lock()?;
+        Ok(lock)
     }
 
     // Only the caller holding the directory lock can create or rename files.
@@ -159,7 +176,8 @@ impl Shared {
         Ok(used)
     }
 
-    fn reserve(&self, lock: &mut File, extra: u64, evict: bool) -> io::Result<bool> {
+    fn reserve(&self, usage: &mut LockFile, extra: u64, evict: bool) -> io::Result<bool> {
+        let lock = &mut usage.file;
         let mut bytes = [0; 8];
         lock.read_exact(&mut bytes)?;
         let mut used = u64::from_le_bytes(bytes);
@@ -367,10 +385,30 @@ mod tests {
         assert_eq!(usage(), 10);
         drop(second.stage(3).unwrap().unwrap());
         assert_eq!(usage(), 3);
+        // Like a child between fork and exec, keep a duplicate descriptor
+        // open after the last rank exits. It must not keep the session alive.
+        let _inherited = first.session.file.try_clone().unwrap();
         drop(first);
+        drop(open());
+        assert_eq!(usage(), 3, "the second rank still holds its session");
         drop(second);
         let _restarted = open();
         assert_eq!(usage(), 0);
+    }
+
+    #[test]
+    fn inherited_descriptor_does_not_block_the_next_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Shared::open(root.path(), "store", "version", 10).unwrap();
+        let writer = cache.lock().unwrap();
+        let _inherited = writer.file.try_clone().unwrap();
+        let next = LockFile::open(&cache.dir.join("usage")).unwrap();
+        assert!(matches!(
+            next.file.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(writer);
+        next.file.try_lock().unwrap();
     }
 
     #[test]
