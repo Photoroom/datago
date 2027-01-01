@@ -575,11 +575,11 @@ unset, the Zarr reader defaults to the available logical CPU count, which is
 rarely the fastest setting on large machines: sweep it with `--sweep` on your
 own chunk layout.
 
-On an AMD EPYC 7R13 (2x48 cores), Datago peaks at 38,900 samples/s with
-16 tasks for one sample per chunk. Throughput drops to 13,908 samples/s at
+On an AMD EPYC 7R13 (2x48 cores), Datago peaks at 29,965 samples/s with
+32 tasks for one sample per chunk. Throughput drops to 13,723 samples/s at
 128 tasks. With eight samples per chunk, more in-flight slices let tasks
-decode different chunks concurrently. Throughput rises from 7,201 samples/s
-at 16 tasks to 11,978 at 32 and peaks at 15,012 at 64. The
+decode different chunks concurrently. Throughput rises from 7,387 samples/s
+at 16 tasks to 11,511 at 32 and peaks at 14,736 at 64. The
 [Local Zarr](#local-zarr) plots show medians of five warm-cache passes.
 
 ## Process images on the fly
@@ -795,18 +795,20 @@ Torch processes; native thread counts can differ.
 
 ## Benchmark machine
 
-We ran Datago 2026.12.3 with Python 3.14 on an AMD EPYC 7R13 server
-(2x48 cores, 192 hardware threads). Each plot covers 1 to 128 workers
-with `--sweep`. Local data sits on an NVMe SSD. WebDataset shards stream
-over HTTP, so those results also depend on the network.
+We benchmarked a release build of Datago (`cf7ba17` combined with
+`d449ed5` on `main`) with Python 3.14.7 and Pillow 12.1.0 on an AMD EPYC
+7R13 server (2x48 cores, 192 hardware threads). Each plot covers 1 to 128
+workers with `--sweep`. ImageNet and WebDataset include startup and use
+one run per worker count. Local data sits on an NVMe SSD. WebDataset
+shards stream over HTTP, so those results also depend on the network.
 
 ## From disk: ImageNet
 
 ImageNet 1k images are small, which is close to a worst case for Datago: there
 is little decoding work per image to spread across cores. Data is served from
-the OS cache and the images are not processed. Datago peaks at 7,876 images/s
-with 32 workers. The Torch DataLoader peaks at 1,097 images/s with 8 workers.
-At 128 workers, Torch takes 7.7 seconds to return the first image.
+the OS cache and the images are not processed. Datago peaks at 7,580 images/s
+with 32 workers. The Torch DataLoader peaks at 1,052 images/s with 8 workers.
+At 128 workers, Torch takes 9.3 seconds to return the first image.
 
 ### AMD EPYC 7R13 (2x48 cores) - IN1k - disk - no processing
 ![AMD EPYC 7R13, ImageNet from disk](assets/epyc_in1k.png)
@@ -821,10 +823,8 @@ adds seconds of startup.
 
 ## Webdataset: FakeIN
 
-On FakeIN, Datago peaks at 3,822 images/s with 64 workers. The webdataset
-library peaks at 524 images/s with 32 workers. Each run includes startup
-time, so the gap depends on how many samples you read and on the bandwidth
-to remote storage.
+Both loaders peak at 32 workers on FakeIN. Datago reads 4,055 images/s
+and the webdataset library reads 568 images/s. Each run reads 2,000 images.
 
 ### AMD EPYC 7R13 (2x48 cores) - FakeIN - webdataset - no processing
 ![AMD EPYC 7R13, FakeIN over HTTP](assets/epyc_wds_fakein.png)
@@ -836,12 +836,14 @@ uv run --group dev python/benchmark_webdataset.py --dataset fakein --sweep --lim
 ## Webdataset: PD12M
 
 PD12M contains high-resolution photos. Without resizing, Datago peaks at
-264 images/s with 128 workers, delivering 3.28 GB/s of decoded pixels.
-The webdataset library peaks at 39 images/s with 32 workers.
+285 images/s with 128 workers (1,278 megapixels/s, 3.69 GB/s of decoded
+pixels). The webdataset library peaks at 45 images/s with 8 workers
+(223 megapixels/s).
 
 The loaders sample different shards, so image sizes vary between runs and
-worker counts. At 128 workers, the images averaged 4.31 megapixels for Datago
-and 5.45 for webdataset.
+worker counts. At 16 workers the photos averaged 5.36 megapixels for Datago
+and 5.37 for webdataset. At that setting the loaders delivered 227 and
+36 images/s respectively.
 
 ### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - no processing
 ![AMD EPYC 7R13, PD12M over HTTP](assets/epyc_wds_pd12m.png)
@@ -853,8 +855,8 @@ uv run --group dev python/benchmark_webdataset.py --dataset pd12m --sweep --limi
 ### AMD EPYC 7R13 (2x48 cores) - PD12M - webdataset - processing
 Datago crops and resizes each image to an aspect-ratio bucket of about
 one megapixel. The webdataset baseline resizes each image to 1024 x 1024.
-With these transforms, Datago peaks at 707 images/s with 128 workers and
-webdataset peaks at 70 images/s with 64 workers.
+With these transforms, Datago peaks at 938 images/s with 128 workers and
+webdataset peaks at 82 images/s with 64 workers.
 
 ![AMD EPYC 7R13, PD12M over HTTP with crop and resize](assets/epyc_wds_pd12m_processing.png)
 
