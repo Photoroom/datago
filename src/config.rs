@@ -80,6 +80,26 @@ impl DatagoClientConfig {
         if config.limit == 0 {
             return Err("limit must be greater than 0".into());
         }
+        if let Some(image_config) = &config.image_config {
+            if let Some(pyramid) = image_config.pyramidal_rescale {
+                if !matches!(config.source_type, SourceType::Zarr) {
+                    return Err("pyramidal_rescale requires a Zarr source".into());
+                }
+                // Population std of samples in [0, 1] cannot exceed 0.5.
+                let threshold = pyramid.multicrop_min_tile_std;
+                if threshold != -1.0 && !(0.0..=0.5).contains(&threshold) {
+                    return Err(
+                        "multicrop_min_tile_std must be in [0, 0.5] or -1 to disable".into(),
+                    );
+                }
+                if pyramid.img_size == 0 {
+                    return Err("pyramidal_rescale.img_size must be greater than 0".into());
+                }
+                if image_config.crop_and_resize {
+                    return Err("pyramidal_rescale cannot be combined with crop_and_resize".into());
+                }
+            }
+        }
         Ok(config)
     }
 }

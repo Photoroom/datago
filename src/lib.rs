@@ -1,8 +1,8 @@
 //! Image data loading with native workers and a Python consumer.
 //!
 //! `source` is the seam between front ends and the back end. A front end is a
-//! `Source`: its generator enumerates work items and its worker prepares one
-//! sample per item. The back end wires any source into the same pipeline:
+//! `Source`: its generator enumerates work items and its worker prepares one or
+//! more samples per item. The back end wires any source into the same pipeline:
 //! bounded queues, a feeder thread and a pool of loading tasks. `worker_utils`
 //! alone publishes samples, enforces the successful-sample limit, and observes
 //! cancellation at every asynchronous wait. `pipeline` records how a pass ended.
@@ -40,7 +40,7 @@ pub use client::{initialize_logging, live_cleanup_threads, DatagoClient};
 pub use error::DatagoError;
 pub use generator_files::SourceFileConfig;
 pub use generator_http::SourceDBConfig;
-pub use image_processing::ImageTransformConfig;
+pub use image_processing::{ImageTransformConfig, PyramidalRescaleConfig};
 pub use structs::{DatagoClientConfig, LatentPayload, PythonImagePayload, Sample};
 
 use pyo3::prelude::*;

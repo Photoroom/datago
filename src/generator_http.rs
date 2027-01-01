@@ -681,6 +681,7 @@ mod tests {
         let context = CachedSourceContext {
             settings: &crate::source::SourceContext {
                 image_transform: Arc::new(None),
+                pyramidal_rescale: None,
                 encoding: ImageEncoding::default(),
                 max_connections: 1,
                 pass: 0,
@@ -699,6 +700,7 @@ mod tests {
         let context = CachedSourceContext {
             settings: &crate::source::SourceContext {
                 image_transform: Arc::new(None),
+                pyramidal_rescale: None,
                 encoding: ImageEncoding::default(),
                 max_connections: 1,
                 pass: 0,

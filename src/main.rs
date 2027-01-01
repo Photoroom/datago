@@ -95,6 +95,7 @@ fn main() {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: 92,
+            pyramidal_rescale: None,
         })
     } else {
         None

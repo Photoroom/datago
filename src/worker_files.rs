@@ -174,6 +174,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: image_processing::EncodeFormat::default(),
             jpeg_quality: 92,
+            pyramidal_rescale: None,
         };
 
         let transform = Some(transform_config.get_ar_aware_transform());
