@@ -274,6 +274,7 @@ mod tests {
     fn load_all(root: &Path, limit: usize) -> Vec<Sample> {
         let context = SourceContext {
             image_transform: Arc::new(None),
+            pyramidal_rescale: None,
             encoding: ImageEncoding::default(),
             max_connections: 1,
             pass: 0,

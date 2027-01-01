@@ -85,8 +85,24 @@ impl ImageEncoding {
     }
 }
 
+/// Expand each image into multi-scale tiles (`#full`, intermediate power-of-two
+/// scales, and native `img_size` tiles). Note that client `limit` counts emitted
+/// tiles rather than source items.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PyramidalRescaleConfig {
+    pub img_size: u32,
+
+    #[serde(default = "default_multicrop_min_tile_std")]
+    pub multicrop_min_tile_std: f32,
+}
+
+fn default_multicrop_min_tile_std() -> f32 {
+    -1.0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ImageTransformConfig {
+    #[serde(default)]
     pub crop_and_resize: bool,
 
     #[serde(default)]
@@ -112,6 +128,9 @@ pub struct ImageTransformConfig {
 
     #[serde(default = "default_jpeg_quality")]
     pub jpeg_quality: u8, // 0-100, default 92
+
+    #[serde(default)]
+    pub pyramidal_rescale: Option<PyramidalRescaleConfig>,
 }
 
 fn default_jpeg_quality() -> u8 {
@@ -547,6 +566,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
 
         let transform = config.get_ar_aware_transform();
@@ -689,6 +709,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = Some(config.get_ar_aware_transform());
 
@@ -771,6 +792,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
 
         let transform = config.get_ar_aware_transform();
@@ -800,6 +822,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = config.get_ar_aware_transform();
 
@@ -820,6 +843,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = config.get_ar_aware_transform();
 
@@ -880,6 +904,7 @@ mod tests {
             image_to_rgb8: false,
             encode_format: EncodeFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            pyramidal_rescale: None,
         };
         let transform = config.get_ar_aware_transform();
 
