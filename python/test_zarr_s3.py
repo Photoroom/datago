@@ -260,3 +260,62 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
         timeout=20,
     )
     assert list(cache_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("s3_store", [None], indirect=True)
+def test_shared_chunks_require_version_and_fresh_metadata(tmp_path, s3_store):
+    import time
+
+    arr = zarr.create_array(
+        store=str(tmp_path / "images"),
+        name="field",
+        shape=(1, 2),
+        chunks=(1, 2),
+        dtype="uint16",
+    )
+    arr[:] = [[1, 2]]
+    cache = tmp_path / "cache"
+    options = {"cache_dir": str(cache), "cache_max_bytes": 1024}
+    reader = slice_reader(**options, cache_namespace="v1")
+    assert reader.get_sample(timeout=10).array.tolist() == [1, 2]
+    assert reader.get_sample(timeout=10) is None
+    deadline = time.monotonic() + 5
+    while not any(len(p.name) == 64 for p in (cache / ".datago-v1").iterdir()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    # A worker in another process reuses the published chunk.
+    arr[:] = [[3, 4]]
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from datago import DatagoClient
+assert DatagoClient(sys.argv[1]).get_sample(timeout=10).array.tolist() == [1, 2]
+""",
+            json.dumps(
+                {
+                    "source_type": "zarr",
+                    "source_config": {
+                        **options,
+                        "cache_namespace": "v1",
+                        "store": "s3://bucket/images",
+                        "array": "field",
+                        "whole_array": False,
+                    },
+                    "samples_buffer_size": 1,
+                    "limit": 1,
+                }
+            ),
+        ],
+        check=True,
+        timeout=20,
+    )
+    fresh = slice_reader(**options, cache_namespace="v2")
+    assert fresh.get_sample(timeout=10).array.tolist() == [3, 4]
+    # Even a warm namespace cannot satisfy an open without remote metadata.
+    (tmp_path / "images/field/zarr.json").write_text("invalid")
+    with pytest.raises(ValueError, match="cannot open"):
+        slice_reader(**options, cache_namespace="v1").start()

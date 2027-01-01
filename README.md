@@ -173,7 +173,7 @@ and `"cache_max_bytes": 1073741824` give one client a 1 GiB disk budget.
 | WebDataset | Complete tar shards, keyed by their complete URL | Shard listings on every pass and incomplete downloads on retry |
 | Zarr on S3 | Whole metadata and chunk objects | Partial reads, including shard ranges |
 
-Every new client starts cold. Keep the remote objects immutable while reusing a
+By default every new client starts cold. Keep the remote objects immutable while reusing a
 client. For DB payloads and S3 objects, a background writer evicts the least
 recently used entries. A busy writer skips new entries. Missing Zarr chunks are
 looked up again. DB payload URLs must stay stable across passes for hits. The
@@ -185,9 +185,43 @@ completed shards in place. A shard that does not fit still streams normally.
 Each rank downloads the full shard and filters samples while reading it. With
 eight ranks and one client per rank, the same shard can occupy eight local copies.
 
-Budget scratch space per client across workers and ranks. Each cached object uses
+In this default mode, budget scratch space per client across workers and ranks. Each cached object uses
 one file descriptor. The OS releases anonymous files when the last handle closes,
 including on abrupt worker exit.
+
+#### Sharing immutable downloads across ranks
+
+For a fixed snapshot, add `"cache_namespace": "images-v12"` alongside
+`cache_dir` and `cache_max_bytes` in each rank's `source_config`. Use a
+private, trusted directory on **node-local disk** with advisory locking and
+atomic rename. Give each node its own cache. NFS and other network filesystems
+are unsupported. Set the same byte budget on all ranks sharing a directory.
+Shared entries survive client exit.
+
+**Rotate the namespace when data, endpoints or access rights change.** A
+cache hit reads the local payload without a remote version or permission
+check. Only share within one trust boundary. The namespace identifies the
+snapshot, and the key includes the source scope and complete URL or object
+path. Zarr array metadata still comes from S3 on every open. WebDataset
+bearer-token changes also start a fresh scope.
+
+**Shared cache entries have no payload checksum.** The cache checks file
+length, so damage that leaves the size unchanged can silently alter a sample
+or cause repeated decode failures and skipped samples. For a temporary
+training cache, use a dedicated directory per run and discard it after all
+ranks exit. If you suspect corruption, use a fresh namespace to download
+the data again.
+
+The budget covers payload bytes across namespaces in `.datago-v1`, including
+in-progress reservations. Allow extra space for filesystem overhead, headers
+and evicted files still held open by readers. Writers reclaim older entries
+under pressure for objects of known size. A shard without a content length
+uses only free space and continues streaming if it outgrows the cache.
+The first rank to open an idle cache scans the directory and reclaims
+abandoned downloads. Other ranks reuse the count. Under pressure, writers
+scan all entries again and normally free an extra 5% to reduce scan frequency.
+Scans serialize writers and can take time with many small chunks. Concurrent
+misses can download the same object twice, but readers only see complete files.
 
 Start the client inside the worker when using multiprocessing. A client already used
 in the parent raises an error if read or restarted after `fork`. Use `spawn` to give
@@ -234,6 +268,13 @@ finally:
 The existing Rust `get_sample()` remains a compatibility wrapper: it logs failures
 and returns `None`. Use `try_get_sample()` when failure must be distinguished from
 normal exhaustion. Python propagates failures through its existing read methods.
+
+### Unreleased
+
+- `crop_and_resize` now uses one centered Lanczos3 pass for 8- and 16-bit
+  images. Crop rounding can change training pixels across all sources.
+  Files, DB and WebDataset now premultiply alpha for 16-bit images as they
+  already did for 8-bit images. Zarr resizes channels independently.
 
 ### Release notes: 2026.12.3
 
@@ -522,6 +563,12 @@ respectively. `float32` supports RGB and RGBA and expects pixel values in
 `[0.0, 1.0]` (out-of-range values clamp when converting to RGB8). Other dtypes
 and shapes can be read in the default ndarray mode.
 
+For 8- and 16-bit images, `crop_and_resize` uses a single centered Lanczos3
+pass. Crop rounding and pixel values can differ from resize-then-crop.
+Files, DB and WebDataset resize with premultiplied alpha. Zarr resizes each
+channel independently, including when encoding to PNG. Explicit RGB8 conversion
+still composites grayscale-with-alpha and RGBA onto gray **after** resizing.
+
 The reader uses [zarrs](https://zarrs.dev/) for v3 and compatible v2 arrays.
 Supported dtypes are bool, 8/16/32/64-bit signed and unsigned integers, and
 16/32/64-bit floats. Missing chunks use the array's fill value. Invalid array
@@ -637,7 +684,7 @@ There are a couple of env variables which will change the behavior of the librar
 
 ## Preamble
 
-Just install the rust toolchain via rustup
+Install Rust 1.89 or newer via rustup to build Datago from source.
 
 ## [Apple Silicon MacOS only]
 

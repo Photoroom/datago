@@ -1,7 +1,7 @@
 use datago::DatagoClient;
 use serde_json::json;
 use std::time::Duration;
-use wiremock::matchers::{header, header_exists, method, path, query_param};
+use wiremock::matchers::{header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // AmazonS3Builder reads process-wide credentials and endpoint settings.
@@ -20,24 +20,13 @@ async fn mock_s3() -> (tokio::sync::MutexGuard<'static, ()>, MockServer) {
 }
 
 async fn mount_object(s3: &MockServer, key: &str, bytes: Vec<u8>) {
-    let size = bytes.len();
-    let response = |status: u16| {
-        ResponseTemplate::new(status)
-            .insert_header("etag", "\"fixture\"")
-            .insert_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-    };
-    Mock::given(method("HEAD"))
-        .and(path(key))
-        .respond_with(response(200).insert_header("content-length", size.to_string()))
-        .mount(s3)
-        .await;
     Mock::given(method("GET"))
         .and(path(key))
         .and(header_exists("authorization"))
-        .and(header("range", format!("bytes=0-{}", size - 1)))
         .respond_with(
-            response(206)
-                .insert_header("content-range", format!("bytes 0-{}/{size}", size - 1))
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"fixture\"")
+                .insert_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
                 .set_body_bytes(bytes),
         )
         .mount(s3)
@@ -254,12 +243,43 @@ async fn reads_s3_manifest_and_keeps_equal_store_names_in_different_buckets_dist
 }
 
 #[tokio::test]
+async fn whole_objects_use_one_get_without_head_or_range_in_both_collection_modes() {
+    let (_env, s3) = mock_s3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("stores.txt");
+    std::fs::write(&manifest, "s3://bucket/image.zarr").unwrap();
+
+    for whole in [true, false] {
+        mount_image(&s3, "/bucket/image.zarr", &[1, 2, 3]).await;
+        let reader = multi_reader(json!({"store": manifest, "whole_array": whole}));
+        let sample = reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(*sample.array.unwrap().data, [1, 2, 3]);
+        assert!(reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_none());
+
+        let requests = s3.received_requests().await.unwrap();
+        for path in ["/bucket/image.zarr/0/.zarray", "/bucket/image.zarr/0/0.0"] {
+            let hits: Vec<_> = requests.iter().filter(|r| r.url.path() == path).collect();
+            assert_eq!(hits.len(), 1, "{path}, whole_array={whole}");
+            assert_eq!(hits[0].method, "GET");
+            assert!(!hits[0].headers.contains_key("range"));
+        }
+        s3.reset().await;
+    }
+}
+
+#[tokio::test]
 async fn child_metadata_access_denial_fails_whole_array_and_slice_passes() {
     let (_env, s3) = mock_s3().await;
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("remote.txt");
     std::fs::write(&manifest, "s3://bucket/denied.zarr").unwrap();
-    Mock::given(method("HEAD"))
+    Mock::given(method("GET"))
         .and(path("/bucket/denied.zarr/0/zarr.json"))
         .respond_with(ResponseTemplate::new(403))
         .mount(&s3)
@@ -293,5 +313,31 @@ async fn incomplete_s3_credentials_fail_collection_passes() {
             .to_string();
         assert!(error.contains("s3://bucket/image.zarr"), "{error}");
         assert!(error.contains("Missing SecretAccessKey"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn failed_chunk_reads_are_fatal_even_after_opening_metadata() {
+    let (_env, s3) = mock_s3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("remote.txt");
+    std::fs::write(&manifest, "s3://bucket/fov_0403.zarr").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/bucket/fov_0403.zarr/0/0.0"))
+        .respond_with(ResponseTemplate::new(400))
+        .with_priority(1)
+        .mount(&s3)
+        .await;
+    mount_image(&s3, "/bucket/fov_0403.zarr", &[1, 2, 3]).await;
+    for whole in [true, false] {
+        let reader = multi_reader(json!({"store": manifest, "whole_array": whole}));
+        let error = reader
+            .try_get_sample_timeout(Duration::from_secs(5))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("S3 read failed") && error.contains("400"),
+            "{error}"
+        );
     }
 }
